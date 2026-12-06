@@ -37,28 +37,22 @@ flowchart LR
 ```mermaid
 flowchart TD
     subgraph Init["project-init (once per spec)"]
-        I1["INPUT_VALIDATION"] --> I2["PRD (gate)"]
-        I2 --> I3["ARCHITECTURE (gate)"]
-        I3 --> I4["PLANNING (gate)"]
-        I4 --> I5["DECOMPOSITION (gate)"]
-        I5 --> I6["FINALIZE (gate)"]
+        direction LR
+        I1["INPUT_VALIDATION"] --> I2["PRD (gate)"] --> I3["ARCHITECTURE (gate)"] --> I4["PLANNING (gate)"] --> I5["DECOMPOSITION (gate)"] --> I6["FINALIZE (gate)"]
     end
 
-    I6 -->|"docs/plan/slice-NNN-*.md"| L1
-
-    subgraph Slice["lifecycle (per slice)"]
-        L1["CONTEXT_CHECK"] --> L2["SCOPE (gate)"]
-        L2 --> L3["PLAN"]
-        L3 --> L4{"Compact Checkpoint"}
-        L4 -->|"New session or skip-compact"| L5["COMPONENTS (gate / skip non-ui)"]
-        L5 --> L6["IMPLEMENT"]
-        L6 --> L7["TEST"]
-        L7 --> L8["VERIFY (gate)"]
-        L8 --> L9["REVIEW (gate)"]
-        L9 --> L10["DOCUMENT"]
-        L10 --> L11["CLOSE (gate)"]
-        L11 --> L12["Archive to .truedev/archive/"]
+    subgraph SlicePlan["lifecycle: Plan & Gate (per slice)"]
+        direction LR
+        L1["CONTEXT_CHECK"] --> L2["SCOPE (gate)"] --> L3["PLAN"] --> L4{"Compact"} --> L5["COMPONENTS (gate / skip)"]
     end
+
+    subgraph SliceExec["lifecycle: Build, Verify & Close"]
+        direction LR
+        L6["IMPLEMENT"] --> L7["TEST"] --> L8["VERIFY (gate)"] --> L9["REVIEW (gate)"] --> L10["DOCUMENT"] --> L11["CLOSE (gate)"] --> L12["Archive"]
+    end
+
+    Init -->|"docs/plan/slice-NNN-*.md"| SlicePlan
+    L5 --> L6
 ```
 
 ### Gate Protection & Tree Integrity

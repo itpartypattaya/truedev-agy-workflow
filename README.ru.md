@@ -37,28 +37,22 @@ flowchart LR
 ```mermaid
 flowchart TD
     subgraph Init["project-init (один раз на ТЗ)"]
-        I1["INPUT_VALIDATION"] --> I2["PRD (гейт)"]
-        I2 --> I3["ARCHITECTURE (гейт)"]
-        I3 --> I4["PLANNING (гейт)"]
-        I4 --> I5["DECOMPOSITION (гейт)"]
-        I5 --> I6["FINALIZE (гейт)"]
+        direction LR
+        I1["INPUT_VALIDATION"] --> I2["PRD (гейт)"] --> I3["ARCHITECTURE (гейт)"] --> I4["PLANNING (гейт)"] --> I5["DECOMPOSITION (гейт)"] --> I6["FINALIZE (гейт)"]
     end
 
-    I6 -->|"docs/plan/slice-NNN-*.md"| L1
-
-    subgraph Slice["lifecycle (на каждый слайс)"]
-        L1["CONTEXT_CHECK"] --> L2["SCOPE (гейт)"]
-        L2 --> L3["PLAN"]
-        L3 --> L4{"Чекпоинт компактизации"}
-        L4 -->|"Новая сессия или skip-compact"| L5["COMPONENTS (гейт / skip non-ui)"]
-        L5 --> L6["IMPLEMENT"]
-        L6 --> L7["TEST"]
-        L7 --> L8["VERIFY (гейт)"]
-        L8 --> L9["REVIEW (гейт)"]
-        L9 --> L10["DOCUMENT"]
-        L10 --> L11["CLOSE (гейт)"]
-        L11 --> L12["Архив .truedev/archive/"]
+    subgraph SlicePlan["lifecycle: план и гейты (на слайс)"]
+        direction LR
+        L1["CONTEXT_CHECK"] --> L2["SCOPE (гейт)"] --> L3["PLAN"] --> L4{"Компакт"} --> L5["COMPONENTS (гейт / skip)"]
     end
+
+    subgraph SliceExec["lifecycle: код, проверка и закрытие"]
+        direction LR
+        L6["IMPLEMENT"] --> L7["TEST"] --> L8["VERIFY (гейт)"] --> L9["REVIEW (гейт)"] --> L10["DOCUMENT"] --> L11["CLOSE (гейт)"] --> L12["Архив"]
+    end
+
+    Init -->|"docs/plan/slice-NNN-*.md"| SlicePlan
+    L5 --> L6
 ```
 
 ### Как работает защита гейта и контроль целостности
