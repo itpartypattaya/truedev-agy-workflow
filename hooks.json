@@ -1,0 +1,30 @@
+{
+  "truedev-agy-workflow": {
+    "PreToolUse": [
+      {
+        "matcher": "^(run_command|edit_file|write_file|invoke_subagent|start_subagent|define_subagent|send_message|post_message|manage_task|schedule|run_workflow|swarm|call_mcp_tool|mcp_.*|generate_image|browser_.*|write_to_file|replace_file_content|multi_replace_file_content)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/truedev_workflow.py hook pre-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python scripts/truedev_workflow.py hook stop",
+        "timeout": 15
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python scripts/truedev_workflow.py hook session-start",
+        "timeout": 15
+      }
+    ]
+  }
+}
