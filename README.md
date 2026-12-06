@@ -52,7 +52,7 @@ flowchart TD
     end
 
     Init -->|"docs/plan/slice-NNN-*.md"| SlicePlan
-    L5 --> L6
+    SlicePlan --> SliceExec
 ```
 
 ### Gate Protection & Tree Integrity
