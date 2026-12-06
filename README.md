@@ -16,6 +16,74 @@ A native Antigravity plugin that keeps long engineering and product tasks from d
 
 ## How it works in Antigravity
 
+### Architecture & Fail-Closed Enforcement
+
+```mermaid
+flowchart LR
+    A["Antigravity Agent"] -->|"Tool call"| H1["PreToolUse Hook"]
+    A -->|"Turn end"| H2["Stop Hook"]
+    A -->|"New session"| H3["SessionStart Hook"]
+
+    H1 -->|"stdin JSON (exit 0 + allow/deny/force_ask)"| R["truedev_workflow.py"]
+    H2 -->|"stdin JSON (exit 0 + continue/{})"| R
+    H3 -->|"stdin JSON (exit 0 + injectSteps)"| R
+
+    R -->|"File lock + atomic write"| S[".truedev/ (project-init.json, lifecycle.json)"]
+    R -->|"Temp GIT_INDEX_FILE + write-tree"| G["Git Working Tree & HEAD"]
+```
+
+### Workflow & User Gates
+
+```mermaid
+flowchart TD
+    subgraph Init["project-init (once per spec)"]
+        I1["INPUT_VALIDATION"] --> I2["PRD (gate)"]
+        I2 --> I3["ARCHITECTURE (gate)"]
+        I3 --> I4["PLANNING (gate)"]
+        I4 --> I5["DECOMPOSITION (gate)"]
+        I5 --> I6["FINALIZE (gate)"]
+    end
+
+    I6 -->|"docs/plan/slice-NNN-*.md"| L1
+
+    subgraph Slice["lifecycle (per slice)"]
+        L1["CONTEXT_CHECK"] --> L2["SCOPE (gate)"]
+        L2 --> L3["PLAN"]
+        L3 --> L4{"Compact Checkpoint"}
+        L4 -->|"New session or skip-compact"| L5["COMPONENTS (gate / skip non-ui)"]
+        L5 --> L6["IMPLEMENT"]
+        L6 --> L7["TEST"]
+        L7 --> L8["VERIFY (gate)"]
+        L8 --> L9["REVIEW (gate)"]
+        L9 --> L10["DOCUMENT"]
+        L10 --> L11["CLOSE (gate)"]
+        L11 --> L12["Archive to .truedev/archive/"]
+    end
+```
+
+### Gate Protection & Tree Integrity
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as Antigravity Agent
+    participant H as PreToolUse Hook
+    participant R as truedev_workflow.py
+
+    A->>H: edit_file / write_file / mcp_* (while gate open)
+    H->>R: Check .truedev/, PLUGIN_ROOT, gate state
+    R-->>H: Gate open -> exit 0 + {"decision": "deny"}
+    H-->>A: Tool blocked
+
+    A->>U: Present evidence & ask for explicit approval
+    U-->>A: Approves gate
+    A->>H: run_command: truedev_workflow.py approve --user-confirmed
+    H-->>U: decision: "force_ask" (UI confirmation)
+    U-->>R: Confirmed
+    R->>R: Verify head_sha + tree_sha (temp GIT_INDEX_FILE)
+    R-->>A: Advance to next step
+```
+
 - **Fail-closed `PreToolUse` (`exit 0` + `{"decision": "deny"}`)**: In Antigravity, non-zero hook exit codes fail open. On any gate, compact checkpoint, or hook error, `PreToolUse` exits `0` with `decision: "deny"`.
 - **Full tool & bypass coverage**: Intercepts file edits (`edit_file`, `write_file`), shell commands (`run_command`), subagents/swarms (`invoke_subagent`, `define_subagent`, `send_message`, `post_message`, `swarm`, `run_workflow`), background tasks/schedules (`manage_task`, `schedule`), eager/lazy MCP (`call_mcp_tool`, `mcp_.*`), image generation, and browser actions.
 - **Unconditional state & plugin protection**: Direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
