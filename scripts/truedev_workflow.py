@@ -9,7 +9,6 @@ import datetime as dt
 import json
 import os
 import re
-import shlex
 import shutil
 import stat
 import subprocess
@@ -60,14 +59,29 @@ READ_ONLY_TOOLS = {
     "ask_question",
 }
 
-SHELL_META_RE = re.compile(r"[;|&><`$%^{}\r\n]")
-ALLOWED_RUNNER_RE = re.compile(
-    r"^\s*(?:py\s+-3(?:\.\d+)?|python(?:\.exe)?)\s+"
-    r"(?:\"[^\"]*truedev_workflow\.py\"|[^\s\"']*truedev_workflow\.py)"
-    r"(?:\s+.*)?$",
+# Antigravity stops a hook after 15 s (hooks.json) and then lets the tool run, so Git calls
+# made by a hook get a shorter limit: see main().
+GIT_TIMEOUT_SECONDS = 15
+
+STATUSES = {"in_progress", "awaiting_approval"}
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# The only form of a slice path that is repeated in a message to the model.
+SLICE_IN_CONTEXT_RE = re.compile(r"(?:[A-Za-z0-9._-]+/){0,6}slice-[A-Za-z0-9._-]{1,80}\.md")
+
+# A runner call is one plain command: interpreter, quoted or bare script path, arguments.
+# The characters are an allowlist, so nothing in it can start a second command or be
+# expanded in PowerShell, cmd or sh. A backslash may not end an argument: it would escape
+# the quote or the space after it.
+_QUOTED = r'"[\w ./\\:=+~,?#@\-\u2013\u2014]*(?<!\\)"'
+_ARGUMENT = r"(?:(?:--[a-z-]+=)?" + _QUOTED + r"|[\w./\\:=+~\-]+(?<!\\))"
+RUNNER_CALL_RE = re.compile(
+    r"[ \t]*(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?(?:[ \t]+-3(?:\.\d+)?)?)"
+    r"[ \t]+(?P<script>" + _ARGUMENT + r")(?P<args>(?:[ \t]+" + _ARGUMENT + r")*)[ \t]*",
     re.IGNORECASE,
 )
-USER_CONFIRMED_SUBCMDS = {"approve", "skip-compact", "abandon", "recover"}
+ARGUMENT_RE = re.compile(_ARGUMENT)
+USER_CONFIRMED_SUBCMDS = {"approve", "reopen", "skip-compact", "abandon", "recover"}
 
 
 class WorkflowError(Exception):
@@ -94,6 +108,12 @@ def _plugin_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def runner_command(*args: str) -> str:
+    """The literal command line that the pre-tool hook recognizes as this runner."""
+    interpreter = "python" if os.name == "nt" else "python3"
+    return " ".join([interpreter, f'"{Path(__file__).resolve()}"', *args])
+
+
 def _is_reparse_point(path: Path) -> bool:
     """Detect symlinks and Windows NTFS junctions/reparse points."""
     if not path.exists() and not path.is_symlink():
@@ -113,6 +133,9 @@ def _run_git(
     args: list[str],
     env_extra: dict[str, str] | None = None,
     check: bool = True,
+    stdin_text: str | None = None,
+    errors: str = "replace",
+    config: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     """Run git safely with hooks/external-diff/fsmonitor disabled."""
     cmd = [
@@ -125,22 +148,31 @@ def _run_git(
         "diff.external=",
         "-c",
         "core.quotePath=false",
+        *config,
         *args,
     ]
     env = os.environ.copy()
+    env["LC_ALL"] = "C"
     if env_extra:
         env.update(env_extra)
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        timeout=15,
-    )
+    source: dict[str, Any] = {"stdin": subprocess.DEVNULL} if stdin_text is None else {"input": stdin_text}
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors=errors,
+            env=env,
+            timeout=GIT_TIMEOUT_SECONDS,
+            **source,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkflowError(f"git {args[0]} did not finish within {GIT_TIMEOUT_SECONDS} s") from exc
+    except OSError as exc:
+        raise WorkflowError(f"cannot run git: {exc}") from exc
     if check and proc.returncode != 0:
-        raise WorkflowError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        raise WorkflowError(f"git {args[0]} failed: {proc.stderr.strip()}")
     return proc
 
 
@@ -162,8 +194,9 @@ def find_repo_root(start: Path | str | None = None) -> Path | None:
 def related_roots(repo_root: Path) -> list[Path]:
     """Return repo_root plus any linked git worktrees (to prevent worktree gate bypass)."""
     roots = [repo_root]
-    if not (repo_root / ".git").exists():
-        return roots
+    marker = repo_root / ".git"
+    if not marker.is_file() and not (marker / "worktrees").is_dir():
+        return roots  # an ordinary single checkout: do not spawn Git on every tool call
     proc = _run_git(repo_root, ["worktree", "list", "--porcelain"], check=False)
     if proc.returncode != 0:
         return roots
@@ -221,6 +254,8 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp_name, path)
     except Exception:
         with contextlib.suppress(OSError):
@@ -229,6 +264,8 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def read_json(path: Path) -> dict[str, Any]:
+    if _is_reparse_point(path):
+        raise WorkflowError(f"{path.name} is a symlink/junction")
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:
@@ -238,33 +275,99 @@ def read_json(path: Path) -> dict[str, Any]:
     return data
 
 
-def active_workflows(repo_root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
-    """Return active (workflow_name, path, state_dict) across repo_root and related worktrees."""
+def validate_state(state: dict[str, Any], workflow: str) -> None:
+    """Accept only what the runner itself writes (0.1.0 included).
+
+    The file can come from somebody else's repository, so the messages name the field and
+    never repeat its value.
+    """
+    steps, gates = _steps_and_gates(workflow)
+
+    def text(field: str, limit: int) -> str:
+        value = state.get(field)
+        if not isinstance(value, str) or len(value) > limit or CONTROL_CHARS_RE.search(value):
+            raise WorkflowError(f"'{field}' must be one line of text, up to {limit} characters")
+        return value
+
+    if state.get("workflow") != workflow:
+        raise WorkflowError(f"'workflow' does not match {WORKFLOW_FILES[workflow]}")
+    if state.get("step") not in steps:
+        raise WorkflowError(f"'step' is not a {workflow} step")
+    if state.get("status") not in STATUSES:
+        raise WorkflowError("'status' is not a known status")
+    if not text("branch", 255):
+        raise WorkflowError("'branch' is empty")
+    text("slice", 500)
+    text("plan_conversation_id", 200)
+    if not isinstance(state.get("awaiting_compact"), bool):
+        raise WorkflowError("'awaiting_compact' must be true or false")
+    if state["awaiting_compact"] and state["step"] != "COMPONENTS":
+        raise WorkflowError("'awaiting_compact' is only possible right after PLAN")
+    history = state.get("history")
+    if not isinstance(history, list) or not all(isinstance(item, dict) for item in history):
+        raise WorkflowError("'history' must be a list of events")
+    if state["status"] == "awaiting_approval":
+        if state["step"] not in gates:
+            raise WorkflowError("this step has no user gate")
+        snapshot = state.get("integrity")
+        if not isinstance(snapshot, dict) or not all(isinstance(v, str) for v in snapshot.values()):
+            raise WorkflowError("an open gate must have an 'integrity' snapshot")
+        if "error" not in snapshot and not OBJECT_ID_RE.fullmatch(snapshot.get("tree_sha", "")):
+            raise WorkflowError("the 'integrity' snapshot has no tree")
+
+
+def own_workflows(repo_root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
+    """Return (workflow_name, path, state_dict) for the state kept in this very checkout."""
+    sdir = _state_dir(repo_root)
+    if _is_reparse_point(sdir):
+        raise WorkflowError(f"{sdir} is a symlink/junction; the user has to remove it by hand")
     found: list[tuple[str, Path, dict[str, Any]]] = []
-    seen_paths: set[Path] = set()
-    for root in related_roots(repo_root):
-        sdir = _state_dir(root)
-        if not sdir.is_dir():
+    for wf_name, fname in WORKFLOW_FILES.items():
+        fpath = sdir / fname
+        if not os.path.lexists(fpath):  # a broken link is damage, not absence
             continue
-        if _is_reparse_point(sdir):
-            raise WorkflowError(f"{sdir} is a symlink/junction")
-        for wf_name, fname in WORKFLOW_FILES.items():
-            fpath = sdir / fname
-            if fpath.is_file():
-                resolved = fpath.resolve()
-                if resolved not in seen_paths:
-                    seen_paths.add(resolved)
-                    found.append((wf_name, fpath, read_json(fpath)))
+        try:
+            state = read_json(fpath)
+            validate_state(state, wf_name)
+        except WorkflowError as exc:
+            command = runner_command("--repo", f'"{repo_root}"', "abandon", "--workflow", wf_name, "--user-confirmed")
+            raise WorkflowError(
+                f"{fpath} is not a valid workflow state: {exc}. Tell the user. "
+                f"To set the file aside and start again, with the user's consent: {command}"
+            ) from exc
+        found.append((wf_name, fpath, state))
+    return found
+
+
+def active_workflows(repo_root: Path) -> list[tuple[str, Path, dict[str, Any]]]:
+    """Return own_workflows() of repo_root and of every linked worktree.
+
+    Only the pre-tool hook looks this wide: a gate also covers the sibling checkouts.
+    Commands and the other hooks change or report nothing but their own checkout.
+    """
+    found: list[tuple[str, Path, dict[str, Any]]] = []
+    seen: set[Path] = set()
+    for root in related_roots(repo_root):
+        resolved = root.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            found.extend(own_workflows(root))
     return found
 
 
 def get_current_branch(repo_root: Path) -> str:
     if not (repo_root / ".git").exists():
         return "NO_GIT"
-    proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], check=False)
-    if proc.returncode != 0:
-        return "UNBORN"
+    # Unlike rev-parse, this also names the branch of a repository without commits.
+    proc = _run_git(repo_root, ["symbolic-ref", "--short", "-q", "HEAD"], check=False)
+    if proc.returncode > 1:
+        raise WorkflowError(f"cannot read the current branch: {proc.stderr.strip()}")
     return proc.stdout.strip() or "HEAD"
+
+
+def _on_recorded_branch(repo_root: Path, state: dict[str, Any]) -> bool:
+    # 0.1.0 wrote UNBORN when the repository had no commits yet: no branch was recorded.
+    return state["branch"] == "UNBORN" or state["branch"] == get_current_branch(repo_root)
 
 
 def get_head_sha(repo_root: Path) -> str:
@@ -287,35 +390,69 @@ def require_state_ignored(repo_root: Path) -> None:
 
 
 def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
-    """Compute tamper-resistant snapshot using temp GIT_INDEX_FILE + write-tree + head_sha."""
-    if not (repo_root / ".git").exists():
-        raise WorkflowError("integrity check requires a git repository")
-    head_sha = get_head_sha(repo_root)
-    git_dir_proc = _run_git(repo_root, ["rev-parse", "--git-path", "index"])
-    real_index = Path(git_dir_proc.stdout.strip())
-    if not real_index.is_absolute():
-        real_index = (repo_root / real_index).resolve()
+    """Hash HEAD and every non-ignored file through a temporary copy of the index.
 
+    Returns head_sha + tree_sha. When Git cannot do it, returns "error" instead of
+    tree_sha: the caller must treat that as "not checked", never as "unchanged".
+    """
+    if not (repo_root / ".git").exists():
+        return {"head_sha": "NO_GIT", "error": "this directory is not a Git repository"}
     fd, tmp_index_name = tempfile.mkstemp(prefix="truedev_idx_", suffix=".idx")
     os.close(fd)
     tmp_index = Path(tmp_index_name)
+    # Settings under which Git may trust the index instead of looking at the file.
+    config = ("-c", "core.ignoreStat=false", "-c", "core.untrackedCache=false")
+    head_sha = ""
     try:
+        head_sha = get_head_sha(repo_root)
+        real_index = repo_root / _run_git(repo_root, ["rev-parse", "--git-path", "index"]).stdout.strip()
         if real_index.is_file():
             shutil.copy2(real_index, tmp_index)
         else:
-            tmp_index.unlink(missing_ok=True)
+            tmp_index.unlink()
         env = {"GIT_INDEX_FILE": str(tmp_index)}
-        _run_git(
-            repo_root,
-            ["update-index", "--no-assume-unchanged", "--no-skip-worktree", "--", "."],
-            env_extra=env,
-            check=False,
-        )
-        _run_git(repo_root, ["add", "-A", "--", "."], env_extra=env)
+        # The copied index keeps assume-unchanged and skip-worktree, and `git add` would then
+        # not look at those files. `ls-files -v` tags them in lower case and with S. Each bit
+        # needs its own update-index call: given both, Git applies only one.
+        listed = _run_git(repo_root, ["ls-files", "-v", "-z"], env_extra=env, errors="surrogateescape")
+        records = [record for record in listed.stdout.split("\0") if record]
+        for flag, paths in (
+            ("--no-assume-unchanged", [r[2:] for r in records if r[0].islower()]),
+            ("--no-skip-worktree", [r[2:] for r in records if r[0] in "Ss"]),
+        ):
+            if paths:
+                _run_git(
+                    repo_root,
+                    ["update-index", flag, "-z", "--stdin"],
+                    env_extra=env,
+                    stdin_text="\0".join(paths) + "\0",
+                    errors="surrogateescape",
+                )
+        _run_git(repo_root, ["add", "-A", "--", "."], env_extra=env, config=config)
         tree_proc = _run_git(repo_root, ["write-tree"], env_extra=env)
         return {"head_sha": head_sha, "tree_sha": tree_proc.stdout.strip()}
+    except (WorkflowError, OSError) as exc:
+        reason = str(exc)
+        if "does not have a commit checked out" in reason:
+            reason = (
+                "a nested Git repository without commits is in the way; commit inside it, "
+                f"remove it or add it to .gitignore ({reason})"
+            )
+        return {"head_sha": head_sha, "error": CONTROL_CHARS_RE.sub(" ", reason)[:500]}
     finally:
         tmp_index.unlink(missing_ok=True)
+
+
+def check_integrity(repo_root: Path, snapshot: dict[str, str]) -> tuple[str, str]:
+    """Compare the tree with a gate snapshot: ("intact" | "changed" | "unchecked", reason)."""
+    if "error" in snapshot:
+        return "unchecked", f"no snapshot was taken when the gate opened: {snapshot['error']}"
+    now = compute_tree_fingerprint(repo_root)
+    if "error" in now:
+        return "unchecked", now["error"]
+    if now != snapshot:
+        return "changed", "the working tree or HEAD changed since the gate opened"
+    return "intact", ""
 
 
 def _steps_and_gates(workflow: str) -> tuple[tuple[str, ...], set[str]]:
@@ -326,11 +463,14 @@ def _steps_and_gates(workflow: str) -> tuple[tuple[str, ...], set[str]]:
     raise WorkflowError(f"unknown workflow: {workflow}")
 
 
+def _archive_stamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+
+
 def _archive_state(repo_root: Path, state_path: Path, state: dict[str, Any]) -> Path:
     archive_dir = _ensure_safe_state_dir(repo_root) / "archive"
     archive_dir.mkdir(parents=True, exist_ok=True)
-    ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dest = archive_dir / f"{ts}-{state_path.name}"
+    dest = archive_dir / f"{_archive_stamp()}-{state_path.name}"
     atomic_write_json(dest, state)
     state_path.unlink(missing_ok=True)
     return dest
@@ -372,9 +512,12 @@ def cmd_init(
     slice_path: str | None = None,
 ) -> dict[str, Any]:
     require_state_ignored(repo_root)
-    steps, gates = _steps_and_gates(workflow)
+    steps, _gates = _steps_and_gates(workflow)
+    slice_path = (slice_path or "").replace("\\", "/")
     if workflow == "lifecycle" and not slice_path:
         raise WorkflowError("lifecycle workflow requires --slice <path>")
+    if slice_path.startswith("/") or ":" in slice_path or ".." in slice_path.split("/"):
+        raise WorkflowError("--slice must be a path inside the repository, relative to its root")
     with workflow_lock(repo_root):
         sdir = _ensure_safe_state_dir(repo_root)
         target = sdir / WORKFLOW_FILES[workflow]
@@ -384,44 +527,83 @@ def cmd_init(
         state: dict[str, Any] = {
             "workflow": workflow,
             "step": first_step,
-            "status": "awaiting_approval" if first_step in gates else "in_progress",
+            "status": "in_progress",
             "branch": get_current_branch(repo_root),
             "head_sha": get_head_sha(repo_root),
-            "slice": slice_path or "",
+            "slice": slice_path,
             "awaiting_compact": False,
             "plan_conversation_id": "",
-            "integrity": compute_tree_fingerprint(repo_root) if first_step in gates else None,
+            "integrity": None,
             "history": [{"at": _utc_now(), "event": "init", "step": first_step}],
         }
+        validate_state(state, workflow)
         atomic_write_json(target, state)
         return state
 
 
+def _next_action(state: dict[str, Any]) -> str:
+    """Tell the agent what the current state is waiting for."""
+    step = state["step"]
+    if state["awaiting_compact"]:
+        if state["plan_conversation_id"]:
+            return (
+                "Ask the user to open a new session (the checkpoint is released on their first message), "
+                "or to run /compact; then, with their consent: skip-compact --user-confirmed"
+            )
+        return (
+            "ANTIGRAVITY_CONVERSATION_ID was not set, so a new session will NOT release the compact "
+            "checkpoint by itself. Ask the user to open a new session or run /compact; then, with "
+            "their consent: skip-compact --user-confirmed"
+        )
+    if state["status"] == "awaiting_approval":
+        after = f"approve --step {step} --user-confirmed; or, to change anything first: reopen --step {step} --user-confirmed"
+        if not any(e.get("event") == "gate" and e.get("step") == step for e in state["history"]):
+            # 0.1.0 opened a gate on entering the step, when nothing was there to approve yet.
+            skip = "; for work without UI: skip --step COMPONENTS --reason non-ui --user-confirmed"
+            return (
+                f"This gate was opened by version 0.1.0 before the work of {step} could be done. If that work "
+                f"is missing, ask the user, run reopen --step {step} --user-confirmed, do it, then gate --step {step}. "
+                f"If it is there, with the user's explicit approval: {after}" + (skip if step == "COMPONENTS" else "")
+            )
+        return f"Show the evidence and wait. With the user's explicit decision: {after}"
+    if step in _steps_and_gates(state["workflow"])[1]:
+        skip = " (no UI in this slice: skip --step COMPONENTS --reason non-ui)" if step == "COMPONENTS" else ""
+        return f"Do the work of {step}, then open its gate: gate --step {step}{skip}"
+    return f"Do the work of {step}, then: finish --step {step}"
+
+
 def cmd_status(repo_root: Path) -> dict[str, Any]:
-    wfs = active_workflows(repo_root)
+    wfs = own_workflows(repo_root)
     if not wfs:
         return {"active": False, "enforcement": "antigravity-hooks", "repo_root": str(repo_root)}
     items = []
     for wf_name, fpath, state in wfs:
-        cur_branch = get_current_branch(repo_root)
-        branch_ok = state.get("branch") == cur_branch
-        integrity_ok = True
-        if state.get("status") == "awaiting_approval" and isinstance(state.get("integrity"), dict):
-            with contextlib.suppress(Exception):
-                integrity_ok = compute_tree_fingerprint(repo_root) == state["integrity"]
+        integrity, detail = "no open gate", ""
+        if state["status"] == "awaiting_approval":
+            integrity, detail = check_integrity(repo_root, state["integrity"])
         items.append(
             {
                 "workflow": wf_name,
                 "path": str(fpath),
-                "step": state.get("step"),
-                "status": state.get("status"),
-                "awaiting_compact": bool(state.get("awaiting_compact")),
-                "slice": state.get("slice"),
-                "branch_ok": branch_ok,
-                "integrity_ok": integrity_ok,
+                "step": state["step"],
+                "status": state["status"],
+                "awaiting_compact": state["awaiting_compact"],
+                "slice": state["slice"],
+                "branch": state["branch"],
+                "branch_ok": _on_recorded_branch(repo_root, state),
+                "integrity": integrity,
+                "integrity_detail": detail,
+                # null means "not checked", which is not the same as true
+                "integrity_ok": {"intact": True, "changed": False}.get(integrity),
+                "next_action": _next_action(state),
             }
         )
-    return {"active": True, "enforcement": "antigravity-hooks", "workflows": items}
+    return {
+        "active": True,
+        "enforcement": "antigravity-hooks",
+        "runner": runner_command(),
+        "workflows": items,
+    }
 
 
 def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[str, Any]:
@@ -445,9 +627,9 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
 
 
 def _get_single_workflow(repo_root: Path, workflow: str | None) -> tuple[Path, dict[str, Any]]:
-    wfs = active_workflows(repo_root)
+    wfs = own_workflows(repo_root)
     if not wfs:
-        raise WorkflowError("no active workflow")
+        raise WorkflowError(f"no active workflow in {repo_root}")
     if workflow:
         for wf_name, fpath, state in wfs:
             if wf_name == workflow:
@@ -458,38 +640,71 @@ def _get_single_workflow(repo_root: Path, workflow: str | None) -> tuple[Path, d
     return wfs[0][1], wfs[0][2]
 
 
-def _check_not_blocked_by_compact(state: dict[str, Any]) -> None:
-    if state.get("awaiting_compact"):
+def _load_step(repo_root: Path, workflow: str | None, step: str) -> tuple[Path, dict[str, Any]]:
+    """Load the state for a step transition: right step, right branch, no open checkpoint."""
+    fpath, state = _get_single_workflow(repo_root, workflow)
+    if state["awaiting_compact"]:
+        raise WorkflowError(f"compact checkpoint is open after PLAN. {_next_action(state)}")
+    if state["step"] != step:
+        raise WorkflowError(f"expected step {state['step']}, got {step}")
+    if not _on_recorded_branch(repo_root, state):
         raise WorkflowError(
-            "compact checkpoint is open after PLAN; open a new session or run "
-            "'skip-compact --user-confirmed' after /compact"
+            f"this workflow was started on branch '{state['branch']}', the current one is "
+            f"'{get_current_branch(repo_root)}'. Switch back, or ask the user and run recover --user-confirmed"
         )
+    return fpath, state
+
+
+def _enter_next_step(state: dict[str, Any]) -> str:
+    steps, _gates = _steps_and_gates(state["workflow"])
+    state["step"] = steps[steps.index(state["step"]) + 1]
+    state["status"] = "in_progress"
+    state["integrity"] = None
+    return state["step"]
 
 
 def cmd_finish(repo_root: Path, step: str, workflow: str | None = None) -> dict[str, Any]:
     with workflow_lock(repo_root):
-        fpath, state = _get_single_workflow(repo_root, workflow)
-        _check_not_blocked_by_compact(state)
-        if state.get("step") != step:
-            raise WorkflowError(f"expected step {state.get('step')}, got {step}")
-        if state.get("status") == "awaiting_approval":
-            raise WorkflowError(f"step {step} is awaiting user approval; cannot finish directly")
-        steps, gates = _steps_and_gates(state["workflow"])
-        idx = steps.index(step)
-        if idx + 1 >= len(steps):
-            raise WorkflowError(f"step {step} is final; use approve --user-confirmed to close")
-        next_step = steps[idx + 1]
-        state["step"] = next_step
+        fpath, state = _load_step(repo_root, workflow, step)
+        if step in _steps_and_gates(state["workflow"])[1]:
+            raise WorkflowError(f"{step} is a user gate and cannot be finished directly. {_next_action(state)}")
+        next_step = _enter_next_step(state)
         state["history"].append({"at": _utc_now(), "event": "finish", "step": step, "next": next_step})
-        if step == "PLAN" and state["workflow"] == "lifecycle":
+        if step == "PLAN":
             state["awaiting_compact"] = True
-            state["plan_conversation_id"] = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-        if next_step in gates:
-            state["status"] = "awaiting_approval"
-            state["integrity"] = compute_tree_fingerprint(repo_root)
-        else:
-            state["status"] = "in_progress"
-            state["integrity"] = None
+            state["plan_conversation_id"] = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
+        atomic_write_json(fpath, state)
+        return state
+
+
+def cmd_gate(repo_root: Path, step: str, workflow: str | None = None) -> dict[str, Any]:
+    """The work of a gate step is done: snapshot the tree and wait for the user."""
+    # A tracked state file would change the very tree it is a snapshot of.
+    require_state_ignored(repo_root)
+    with workflow_lock(repo_root):
+        fpath, state = _load_step(repo_root, workflow, step)
+        if step not in _steps_and_gates(state["workflow"])[1]:
+            raise WorkflowError(f"{step} has no user gate. {_next_action(state)}")
+        if state["status"] == "awaiting_approval":
+            raise WorkflowError(f"the gate of {step} is already open. {_next_action(state)}")
+        state["status"] = "awaiting_approval"
+        state["integrity"] = compute_tree_fingerprint(repo_root)
+        state["history"].append({"at": _utc_now(), "event": "gate", "step": step})
+        atomic_write_json(fpath, state)
+        return state
+
+
+def cmd_reopen(repo_root: Path, step: str, user_confirmed: bool, workflow: str | None = None) -> dict[str, Any]:
+    """Send an open gate back to work; earlier approvals stay."""
+    if not user_confirmed:
+        raise WorkflowError("reopen requires --user-confirmed")
+    with workflow_lock(repo_root):
+        fpath, state = _load_step(repo_root, workflow, step)
+        if state["status"] != "awaiting_approval":
+            raise WorkflowError(f"the gate of {step} is not open. {_next_action(state)}")
+        state["status"] = "in_progress"
+        state["integrity"] = None
+        state["history"].append({"at": _utc_now(), "event": "reopen", "step": step})
         atomic_write_json(fpath, state)
         return state
 
@@ -504,33 +719,22 @@ def cmd_approve(
     if not user_confirmed:
         raise WorkflowError("approve requires --user-confirmed")
     with workflow_lock(repo_root):
-        fpath, state = _get_single_workflow(repo_root, workflow)
-        _check_not_blocked_by_compact(state)
-        if state.get("step") != step or state.get("status") != "awaiting_approval":
-            raise WorkflowError(f"step {step} is not awaiting approval (current: {state.get('step')} / {state.get('status')})")
-        expected_fp = state.get("integrity")
-        if isinstance(expected_fp, dict) and not accept_changes:
-            actual_fp = compute_tree_fingerprint(repo_root)
-            if actual_fp != expected_fp:
-                raise WorkflowError(
-                    "working tree or HEAD changed since gate opened; inspect changes or pass --accept-changes"
-                )
-        steps, gates = _steps_and_gates(state["workflow"])
-        idx = steps.index(step)
-        state["history"].append({"at": _utc_now(), "event": "approve", "step": step})
-        if idx + 1 >= len(steps):
+        fpath, state = _load_step(repo_root, workflow, step)
+        if state["status"] != "awaiting_approval":
+            raise WorkflowError(f"step {step} is not awaiting approval. {_next_action(state)}")
+        verdict, reason = check_integrity(repo_root, state["integrity"])
+        if verdict != "intact" and not accept_changes:
+            raise WorkflowError(
+                f"integrity {verdict}: {reason}. Tell the user; only if they accept it, "
+                "approve again with --user-confirmed --accept-changes"
+            )
+        state["history"].append({"at": _utc_now(), "event": "approve", "step": step, "integrity": verdict})
+        if step == _steps_and_gates(state["workflow"])[0][-1]:
             state["status"] = "completed"
             state["integrity"] = None
             archived = _archive_state(repo_root, fpath, state)
             return {"completed": True, "archived_to": str(archived), "state": state}
-        next_step = steps[idx + 1]
-        state["step"] = next_step
-        if next_step in gates:
-            state["status"] = "awaiting_approval"
-            state["integrity"] = compute_tree_fingerprint(repo_root)
-        else:
-            state["status"] = "in_progress"
-            state["integrity"] = None
+        _enter_next_step(state)
         atomic_write_json(fpath, state)
         return state
 
@@ -544,18 +748,13 @@ def cmd_skip(
 ) -> dict[str, Any]:
     if step != "COMPONENTS" or not reason.strip():
         raise WorkflowError("only COMPONENTS may be skipped with a non-empty --reason")
-    if not user_confirmed and reason.strip() != "non-ui":
+    if not user_confirmed and reason != "non-ui":
         raise WorkflowError("skipping COMPONENTS with custom reason requires --user-confirmed")
     with workflow_lock(repo_root):
-        fpath, state = _get_single_workflow(repo_root, workflow)
-        _check_not_blocked_by_compact(state)
-        if state.get("step") != "COMPONENTS":
-            raise WorkflowError(f"current step is {state.get('step')}, not COMPONENTS")
-        steps, gates = _steps_and_gates(state["workflow"])
-        next_step = steps[steps.index("COMPONENTS") + 1]
-        state["step"] = next_step
-        state["status"] = "awaiting_approval" if next_step in gates else "in_progress"
-        state["integrity"] = compute_tree_fingerprint(repo_root) if next_step in gates else None
+        fpath, state = _load_step(repo_root, workflow, step)
+        if state["status"] == "awaiting_approval" and not user_confirmed:
+            raise WorkflowError("the gate of COMPONENTS is open; skipping it now requires --user-confirmed")
+        _enter_next_step(state)
         state["history"].append({"at": _utc_now(), "event": "skip", "step": step, "reason": reason})
         atomic_write_json(fpath, state)
         return state
@@ -578,10 +777,20 @@ def cmd_abandon(repo_root: Path, user_confirmed: bool, workflow: str | None = No
     if not user_confirmed:
         raise WorkflowError("abandon requires --user-confirmed")
     with workflow_lock(repo_root):
-        fpath, state = _get_single_workflow(repo_root, workflow)
-        state["status"] = "abandoned"
-        state["history"].append({"at": _utc_now(), "event": "abandon"})
-        archived = _archive_state(repo_root, fpath, state)
+        # The file is moved as it is, unread: this is the way out of a damaged state.
+        present = [
+            _state_dir(repo_root) / fname
+            for name, fname in WORKFLOW_FILES.items()
+            if workflow in (None, name) and os.path.lexists(_state_dir(repo_root) / fname)
+        ]
+        if not present:
+            raise WorkflowError(f"no active workflow in {repo_root}")
+        if len(present) > 1:
+            raise WorkflowError("multiple active workflows; specify --workflow")
+        archive_dir = _state_dir(repo_root) / "archive"
+        archive_dir.mkdir(exist_ok=True)
+        archived = archive_dir / f"{_archive_stamp()}-abandoned-{present[0].name}"
+        os.replace(present[0], archived)
         return {"abandoned": True, "archived_to": str(archived)}
 
 
@@ -604,6 +813,13 @@ def cmd_recover(repo_root: Path, user_confirmed: bool, workflow: str | None = No
 # ---------------------------------------------------------------------------
 
 
+# Injected as a system message: fixed text, nothing from the file or its path.
+INVALID_STATE_MESSAGE = (
+    "TrueDev: the workflow state in .truedev/ is damaged or was not written by this plugin, so "
+    "changes are blocked. Run the runner's status command and show its message to the user."
+)
+
+
 def _read_hook_payload() -> dict[str, Any]:
     raw = sys.stdin.read()
     if not raw.strip():
@@ -614,84 +830,110 @@ def _read_hook_payload() -> dict[str, Any]:
     return data
 
 
+def _payload_dirs(payload: dict[str, Any]) -> list[Path]:
+    """Directories the call may work in: its Cwd, the agent's cwd, the workspaces.
+
+    The hook process itself runs in the plugin folder, so relative paths of a tool call are
+    never resolved against the current directory.
+    """
+    ws_paths = payload.get("workspacePaths")
+    raw = [payload.get("cwd"), *(ws_paths if isinstance(ws_paths, list) else [])]
+    dirs = [Path(p.strip()) for p in raw if isinstance(p, str) and p.strip()]
+    args = _tool_args(payload)
+    for key in ("Cwd", "cwd"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            dirs = [d / val.strip() for d in dirs or [Path()]] + dirs
+    return [d for d in dirs if d.is_absolute()]
+
+
+def _tool_args(payload: dict[str, Any]) -> dict[str, Any]:
+    tool_call = payload.get("toolCall")
+    args = tool_call.get("args") if isinstance(tool_call, dict) else None
+    return args if isinstance(args, dict) else {}
+
+
+def _target_paths(payload: dict[str, Any], dirs: list[Path]) -> list[Path]:
+    """Files named by the tool call; a relative one is taken in every candidate directory."""
+    args = _tool_args(payload)
+    values = [args.get(key) for key in ("Path", "path", "TargetFile")]
+    return [d / v.strip() for v in values if isinstance(v, str) and v.strip() for d in dirs or [Path()]]
+
+
 def _collect_candidate_roots(payload: dict[str, Any]) -> list[Path]:
     """Resolve all unique repo roots from cwd, workspacePaths, and toolCall target Path."""
-    candidates: list[str] = []
-    cwd = payload.get("cwd")
-    if isinstance(cwd, str) and cwd.strip():
-        candidates.append(cwd.strip())
-    ws_paths = payload.get("workspacePaths")
-    if isinstance(ws_paths, list):
-        for p in ws_paths:
-            if isinstance(p, str) and p.strip():
-                candidates.append(p.strip())
-    tool_call = payload.get("toolCall")
-    if isinstance(tool_call, dict):
-        args = tool_call.get("args")
-        if isinstance(args, dict):
-            for key in ("Path", "path", "TargetFile", "Cwd", "cwd"):
-                val = args.get(key)
-                if isinstance(val, str) and val.strip():
-                    candidates.append(val.strip())
+    dirs = _payload_dirs(payload)
     roots: list[Path] = []
-    seen: set[Path] = set()
-    for item in candidates:
+    for item in [*dirs, *(t for t in _target_paths(payload, dirs) if t.is_absolute())]:
         root = find_repo_root(item)
-        if root is not None:
-            res = root.resolve()
-            if res not in seen:
-                seen.add(res)
-                roots.append(root)
+        if root is not None and root not in roots:
+            roots.append(root)
     return roots
 
 
-def _targets_protected_path(path_str: str, repo_roots: list[Path]) -> bool:
-    """Block edits to .truedev/, truedev.project.json, PLUGIN_ROOT, or global hooks.json."""
-    if not path_str.strip():
-        return False
-    norm = path_str.replace("\\", "/").lower()
-    if "/.truedev/" in norm or norm.endswith("/.truedev") or norm.endswith(f"/{PROJECT_CONFIG_FILE}"):
-        return True
-    if norm.endswith("/.gemini/config/hooks.json"):
-        return True
-    p_root = _plugin_root().resolve()
-    try:
-        target = Path(path_str).resolve()
-        if target == p_root or p_root in target.parents:
+def _is_protected_path(target: Path) -> bool:
+    """True for .truedev/, truedev.project.json, the plugin folder and the global hooks.json."""
+    candidates = [target]
+    if target.is_absolute():
+        try:
+            candidates.append(target.resolve())
+        except (OSError, ValueError):
             return True
-        for r in repo_roots:
-            sdir = _state_dir(r).resolve()
-            if target == sdir or sdir in target.parents:
-                return True
-    except OSError:
-        return True
-    return False
+    for path in candidates:
+        # Windows ignores trailing dots and spaces in a name.
+        parts = [part.rstrip(". ").lower() for part in re.split(r"[\\/]+", str(path))]
+        if STATE_DIR_NAME in parts or parts[-1] == PROJECT_CONFIG_FILE:
+            return True
+        if parts[-3:] == [".gemini", "config", "hooks.json"]:
+            return True
+    p_root = _plugin_root()
+    return candidates[-1] == p_root or p_root in candidates[-1].parents
 
 
-def _is_safe_runner_command(cmd_line: str) -> tuple[bool, bool]:
-    """Return (is_safe_runner, is_user_confirmed_cmd)."""
-    if not cmd_line or SHELL_META_RE.search(cmd_line):
-        return False, False
-    if not ALLOWED_RUNNER_RE.match(cmd_line):
-        return False, False
+def _parse_runner_command(cmd_line: str) -> argparse.Namespace | None:
+    """Parse a command line that is exactly one call of this installed runner, else None.
+
+    The arguments go through the parser the runner itself uses, so the hook and the runner
+    cannot disagree about what a command does.
+    """
+    match = RUNNER_CALL_RE.fullmatch(cmd_line)
+    if match is None:
+        return None
+    script = Path(match["script"].strip('"'))
     try:
-        tokens = shlex.split(cmd_line, posix=False)
-    except ValueError:
-        return False, False
-    # Reject flags between python and script (e.g. python -c ...)
-    script_idx = next((i for i, t in enumerate(tokens) if t.lower().strip('"').endswith("truedev_workflow.py")), -1)
-    if script_idx < 1:
-        return False, False
-    for mid in tokens[1:script_idx]:
-        if mid.startswith("-"):
-            return False, False
-    subcmd = tokens[script_idx + 1] if script_idx + 1 < len(tokens) else ""
-    return True, (subcmd in USER_CONFIRMED_SUBCMDS)
+        if not script.is_absolute() or script.resolve() != Path(__file__).resolve():
+            return None
+    except (OSError, ValueError):
+        return None
+    argv = [arg.replace('"', "") for arg in ARGUMENT_RE.findall(match["args"])]
+    try:
+        with open(os.devnull, "w") as null, contextlib.redirect_stdout(null), contextlib.redirect_stderr(null):
+            args = _build_parser().parse_args(argv)
+    except SystemExit:
+        return None
+    # `hook session-start` releases the compact checkpoint: only Antigravity may call it.
+    return None if args.command == "hook" else args
+
+
+def _confirmation_reason(args: argparse.Namespace) -> str | None:
+    """Why this runner command needs the user, or None if the agent may run it alone."""
+    if getattr(args, "accept_changes", False):
+        return (
+            "TrueDev: approve a gate although the files changed after it was opened, or could not be "
+            "checked. Confirm only if you accept that."
+        )
+    if (
+        args.command in USER_CONFIRMED_SUBCMDS
+        or getattr(args, "user_confirmed", False)
+        or (args.command == "skip" and args.reason != "non-ui")
+    ):
+        return f"TrueDev: '{args.command}' is the user's decision. Confirm only if you made it."
+    return None
 
 
 def _command_touches_protected(cmd_line: str) -> bool:
     low = cmd_line.lower()
-    return any(tok in low for tok in (".truedev", PROJECT_CONFIG_FILE, "truedev-agy-workflow", "hooks.json"))
+    return any(tok in low for tok in (STATE_DIR_NAME, PROJECT_CONFIG_FILE, "truedev-agy-workflow", "hooks.json"))
 
 
 def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
@@ -699,71 +941,76 @@ def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(tool_call, dict):
         return {"decision": "deny", "reason": "TrueDev fail-closed: missing toolCall in PreToolUse payload"}
     tool_name = str(tool_call.get("name", ""))
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    args = _tool_args(payload)
 
     if tool_name in READ_ONLY_TOOLS:
         return {"decision": "allow"}
 
+    # The runner comes first: it checks the state itself, and `abandon` has to work on a
+    # state that cannot be read.
+    cmd_line = str(args.get("CommandLine", "")) if tool_name == "run_command" else ""
+    runner_args = _parse_runner_command(cmd_line)
+    if runner_args is not None:
+        reason = _confirmation_reason(runner_args)
+        return {"decision": "force_ask", "reason": reason} if reason else {"decision": "allow"}
+
     roots = _collect_candidate_roots(payload)
     all_wfs: list[tuple[Path, str, dict[str, Any]]] = []
-    for root in roots:
-        for wf_name, _fpath, state in active_workflows(root):
-            all_wfs.append((root, wf_name, state))
+    try:
+        for root in roots:
+            for wf_name, fpath, state in active_workflows(root):
+                all_wfs.append((fpath.parent.parent, wf_name, state))
+    except WorkflowError as exc:
+        return {"decision": "deny", "reason": f"TrueDev fail-closed: {exc}"}
 
     if not all_wfs:
         return {"decision": "allow"}
 
-    # 1. Unconditional protection of .truedev/ and PLUGIN_ROOT on ALL steps
-    for key in ("Path", "path", "TargetFile"):
-        val = args.get(key)
-        if isinstance(val, str) and _targets_protected_path(val, roots):
-            return {
-                "decision": "deny",
-                "reason": "TrueDev guard: direct edits to .truedev/, plugin files, or hooks.json are forbidden; use truedev_workflow.py.",
-            }
-
-    if tool_name == "run_command":
-        cmd_line = str(args.get("CommandLine", ""))
-        is_runner, is_user_cmd = _is_safe_runner_command(cmd_line)
-        if is_runner:
-            if is_user_cmd:
-                return {
-                    "decision": "force_ask",
-                    "reason": "TrueDev user-confirmed command requires explicit user confirmation.",
-                }
-            return {"decision": "allow"}
-        if _command_touches_protected(cmd_line):
-            return {
-                "decision": "deny",
-                "reason": "TrueDev guard: shell access to .truedev/ or plugin files is forbidden.",
-            }
+    # 1. Protection of .truedev/ and PLUGIN_ROOT on ALL steps of an active workflow
+    if any(_is_protected_path(target) for target in _target_paths(payload, _payload_dirs(payload))):
+        return {
+            "decision": "deny",
+            "reason": "TrueDev guard: direct edits to .truedev/, plugin files, or hooks.json are forbidden; use truedev_workflow.py.",
+        }
+    if "truedev_workflow.py" in cmd_line.lower() or "--user-confirmed" in cmd_line.lower():
+        return {
+            "decision": "deny",
+            "reason": (
+                "TrueDev guard: this is not a runner call the hook can check. Write it as one plain command with "
+                "the literal path: no variables, brackets, pipes or single quotes, with arguments the runner "
+                f"accepts. Example: {runner_command('status')}"
+            ),
+        }
+    if _command_touches_protected(cmd_line):
+        return {
+            "decision": "deny",
+            "reason": "TrueDev guard: shell access to .truedev/ or plugin files is forbidden.",
+        }
 
     # 2. Gate & compact checkpoint enforcement
     gated = [
-        (wf, st)
-        for _r, wf, st in all_wfs
-        if st.get("status") == "awaiting_approval" or st.get("awaiting_compact")
+        (root, wf, st)
+        for root, wf, st in all_wfs
+        if st["status"] == "awaiting_approval" or st["awaiting_compact"]
     ]
     if not gated:
         return {"decision": "allow"}
 
-    wf_name, state = gated[0]
     if tool_name == "manage_task" and args.get("Action") in {"list", "status"}:
         return {"decision": "allow"}
 
-    if state.get("awaiting_compact"):
+    root, wf_name, state = gated[0]
+    where = f"[{wf_name}]" if root in roots else f"[{wf_name}, checkout {root}]"
+    if state["awaiting_compact"]:
         return {
             "decision": "deny",
-            "reason": (
-                f"TrueDev [{wf_name}] compact checkpoint is open after PLAN. "
-                "Ask the user to open a new session or run /compact + skip-compact --user-confirmed."
-            ),
+            "reason": f"TrueDev {where} compact checkpoint is open after PLAN. {_next_action(state)}",
         }
     return {
         "decision": "deny",
         "reason": (
-            f"TrueDev [{wf_name}] gate '{state.get('step')}' is awaiting user approval. "
-            "Do not modify files or delegate until the user explicitly approves."
+            f"TrueDev {where} gate '{state['step']}' is awaiting user approval. "
+            f"Do not modify files or delegate until the user decides. {_next_action(state)}"
         ),
     }
 
@@ -789,14 +1036,18 @@ def cmd_hook_stop() -> int:
             sys.stdout.write("{}\n")
             return 0
         for root in _collect_candidate_roots(payload):
-            cur_branch = get_current_branch(root)
-            for wf_name, _fpath, state in active_workflows(root):
-                if state.get("branch") and state.get("branch") != cur_branch:
+            try:
+                workflows = own_workflows(root)
+            except WorkflowError:
+                resp = {"decision": "continue", "reason": INVALID_STATE_MESSAGE}
+                break
+            for wf_name, _fpath, state in workflows:
+                if not _on_recorded_branch(root, state):
                     resp = {
                         "decision": "continue",
                         "reason": (
-                            f"TrueDev [{wf_name}] branch mismatch: state expects '{state.get('branch')}', "
-                            f"current is '{cur_branch}'. Run status/recover before finishing."
+                            f"TrueDev [{wf_name}] branch mismatch: this workflow was started on another branch. "
+                            "Run the runner's status command, then switch back or ask the user about recover."
                         ),
                     }
                     break
@@ -818,31 +1069,39 @@ def cmd_hook_session_start() -> int:
         lines: list[str] = []
 
         for root in _collect_candidate_roots(payload):
-            for wf_name, fpath, state in active_workflows(root):
+            try:
+                workflows = own_workflows(root)
+            except WorkflowError:
+                lines.append(INVALID_STATE_MESSAGE)
+                continue
+            for wf_name, fpath, state in workflows:
                 # Release compact checkpoint only on a non-subagent new session with user input
                 if (
-                    state.get("awaiting_compact")
+                    state["awaiting_compact"]
                     and conv_id
-                    and state.get("plan_conversation_id")
-                    and conv_id != state.get("plan_conversation_id")
+                    and state["plan_conversation_id"]
+                    and conv_id != state["plan_conversation_id"]
                     and not is_subagent
                     and last_input
                 ):
                     with workflow_lock(root):
                         fresh = read_json(fpath)
-                        if fresh.get("awaiting_compact"):
+                        validate_state(fresh, wf_name)
+                        if fresh["awaiting_compact"]:
                             fresh["awaiting_compact"] = False
                             fresh["history"].append(
                                 {"at": _utc_now(), "event": "auto-release-compact", "conversationId": conv_id}
                             )
                             atomic_write_json(fpath, fresh)
-                            state = fresh
+                        state = fresh
+                # Only known step names and a path of a strict form reach the system message.
+                slice_ref = state["slice"] if SLICE_IN_CONTEXT_RE.fullmatch(state["slice"]) else "see status"
                 lines.append(
-                    f"TrueDev active [{wf_name}]: step={state.get('step')} "
-                    f"status={state.get('status')} awaiting_compact={bool(state.get('awaiting_compact'))} "
-                    f"slice={state.get('slice') or '-'}"
+                    f"TrueDev active [{wf_name}]: step={state['step']} status={state['status']} "
+                    f"awaiting_compact={state['awaiting_compact']} slice={slice_ref if state['slice'] else '-'}"
                 )
         if lines:
+            lines.append(f"TrueDev runner, always called in this literal form: {runner_command('status')}")
             resp = {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
     except Exception:
         resp = {}
@@ -874,6 +1133,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fin = sub.add_parser("finish")
     p_fin.add_argument("--step", required=True)
     p_fin.add_argument("--workflow")
+
+    p_gate = sub.add_parser("gate")
+    p_gate.add_argument("--step", required=True)
+    p_gate.add_argument("--workflow")
+
+    p_reo = sub.add_parser("reopen")
+    p_reo.add_argument("--step", required=True)
+    p_reo.add_argument("--workflow")
+    p_reo.add_argument("--user-confirmed", action="store_true")
 
     p_app = sub.add_parser("approve")
     p_app.add_argument("--step", required=True)
@@ -908,6 +1176,8 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
     args = _build_parser().parse_args(argv)
     if args.command == "hook":
+        global GIT_TIMEOUT_SECONDS
+        GIT_TIMEOUT_SECONDS = 4
         if args.event == "pre-tool":
             return cmd_hook_pre_tool()
         if args.event == "stop":
@@ -929,6 +1199,10 @@ def main(argv: list[str] | None = None) -> int:
             out = cmd_inspect(repo_root, args.subcommand, args.target)
         elif args.command == "finish":
             out = cmd_finish(repo_root, args.step, args.workflow)
+        elif args.command == "gate":
+            out = cmd_gate(repo_root, args.step, args.workflow)
+        elif args.command == "reopen":
+            out = cmd_reopen(repo_root, args.step, args.user_confirmed, args.workflow)
         elif args.command == "approve":
             out = cmd_approve(repo_root, args.step, args.user_confirmed, args.accept_changes, args.workflow)
         elif args.command == "skip":
@@ -941,9 +1215,11 @@ def main(argv: list[str] | None = None) -> int:
             out = cmd_recover(repo_root, args.user_confirmed, args.workflow)
         else:
             raise WorkflowError(f"unsupported command: {args.command}")
+        if "step" in out:
+            out = {**out, "next_action": _next_action(out)}
         sys.stdout.write(json.dumps(out, ensure_ascii=False, indent=2) + "\n")
         return 0
-    except WorkflowError as exc:
+    except (WorkflowError, OSError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 
