@@ -67,7 +67,8 @@ class TestHooksContract(unittest.TestCase):
             clean_dir = tmp / "clean"
             clean_dir.mkdir()
             td.cmd_init(repo, "project-init")
-            td.cmd_finish(repo, "INPUT_VALIDATION")  # opens PRD gate
+            td.cmd_finish(repo, "INPUT_VALIDATION")
+            td.cmd_gate(repo, "PRD")
 
             blocked_calls = [
                 {"name": "edit_file", "args": {"Path": str(repo / "a.txt")}},
@@ -145,6 +146,7 @@ class TestHooksContract(unittest.TestCase):
             repo = _init_repo(Path(td_dir))
             td.cmd_init(repo, "lifecycle", slice_path="docs/plan/slice-001.md")
             td.cmd_finish(repo, "CONTEXT_CHECK")
+            td.cmd_gate(repo, "SCOPE")
             td.cmd_approve(repo, "SCOPE", user_confirmed=True)
             os.environ["ANTIGRAVITY_CONVERSATION_ID"] = "plan-conv"
             try:

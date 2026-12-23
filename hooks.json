@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python scripts/truedev_workflow.py hook pre-tool",
+            "command": "python scripts/truedev_workflow.py hook pre-tool || python3 scripts/truedev_workflow.py hook pre-tool",
             "timeout": 15
           }
         ]
@@ -15,14 +15,14 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python scripts/truedev_workflow.py hook stop",
+        "command": "python scripts/truedev_workflow.py hook stop || python3 scripts/truedev_workflow.py hook stop",
         "timeout": 15
       }
     ],
     "SessionStart": [
       {
         "type": "command",
-        "command": "python scripts/truedev_workflow.py hook session-start",
+        "command": "python scripts/truedev_workflow.py hook session-start || python3 scripts/truedev_workflow.py hook session-start",
         "timeout": 15
       }
     ]

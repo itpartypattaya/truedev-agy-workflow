@@ -61,6 +61,8 @@ class TestStateMachine(unittest.TestCase):
 
             st = td.cmd_finish(repo, "CONTEXT_CHECK")
             self.assertEqual(st["step"], "SCOPE")
+            self.assertEqual(st["status"], "in_progress")
+            st = td.cmd_gate(repo, "SCOPE")
             self.assertEqual(st["status"], "awaiting_approval")
 
             with self.assertRaises(td.WorkflowError):
@@ -93,14 +95,17 @@ class TestStateMachine(unittest.TestCase):
             self.assertEqual(st["step"], "TEST")
             st = td.cmd_finish(repo, "TEST")
             self.assertEqual(st["step"], "VERIFY")
+            st = td.cmd_gate(repo, "VERIFY")
             self.assertEqual(st["status"], "awaiting_approval")
 
             st = td.cmd_approve(repo, "VERIFY", user_confirmed=True)
             self.assertEqual(st["step"], "REVIEW")
+            td.cmd_gate(repo, "REVIEW")
             st = td.cmd_approve(repo, "REVIEW", user_confirmed=True)
             self.assertEqual(st["step"], "DOCUMENT")
             st = td.cmd_finish(repo, "DOCUMENT")
             self.assertEqual(st["step"], "CLOSE")
+            td.cmd_gate(repo, "CLOSE")
 
             res = td.cmd_approve(repo, "CLOSE", user_confirmed=True)
             self.assertTrue(res["completed"])
@@ -113,6 +118,7 @@ class TestStateMachine(unittest.TestCase):
             st = td.cmd_init(repo, "project-init")
             st = td.cmd_finish(repo, "INPUT_VALIDATION")
             self.assertEqual(st["step"], "PRD")
+            td.cmd_gate(repo, "PRD")
 
             # Untracked file with spaces and Cyrillic created after gate opened
             (repo / "тест файл.txt").write_text("изменение", encoding="utf-8")
@@ -122,6 +128,7 @@ class TestStateMachine(unittest.TestCase):
             # Explicit --accept-changes works
             st = td.cmd_approve(repo, "PRD", user_confirmed=True, accept_changes=True)
             self.assertEqual(st["step"], "ARCHITECTURE")
+            td.cmd_gate(repo, "ARCHITECTURE")
 
             # New commit (HEAD change) also invalidates fingerprint
             _git(repo, "add", ".")
@@ -132,7 +139,8 @@ class TestStateMachine(unittest.TestCase):
     def test_inspect_blocks_path_escape(self) -> None:
         with tempfile.TemporaryDirectory() as td_dir:
             repo = _init_git_repo(Path(td_dir))
-            with self.assertRaises(td.WorkflowError):
+            (repo.parent / "outside.txt").write_text("outside\n", encoding="utf-8")
+            with self.assertRaisesRegex(td.WorkflowError, "escapes"):
                 td.cmd_inspect(repo, "file", "../outside.txt")
             out = td.cmd_inspect(repo, "file", "README.md")
             self.assertEqual(out["content"], "hello\n")

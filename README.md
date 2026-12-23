@@ -10,13 +10,13 @@ A native Antigravity plugin that keeps long engineering and product tasks from d
 | --- | --- |
 | `project-init` skill | Turns a specification into requirements, PRD, architecture, plan, and dependency-ordered slices (`docs/plan/slice-NNN-*.md`) |
 | `lifecycle` skill | Walks one slice through 10 steps (`CONTEXT_CHECK → SCOPE → PLAN → COMPONENTS → IMPLEMENT → TEST → VERIFY → REVIEW → DOCUMENT → CLOSE`) with 5 user gates |
-| Antigravity hooks (`hooks.json`) | Fail-closed `PreToolUse`, `Stop`, and `SessionStart` guards returning `exit 0` + JSON |
+| Antigravity hooks (`hooks.json`) | Fail-closed `PreToolUse` guard; `Stop` and `SessionStart` reminders. All return `exit 0` + JSON |
 | Python runner (`scripts/truedev_workflow.py`) | Stdlib-only state machine with file locks, `.gitignore` enforcement, safe `inspect` subcommands, and `GIT_INDEX_FILE` + `write-tree` integrity checks |
 | Scoped rules (`rules/AGENTS.md`) | Active only when `.truedev/` exists or when `project-init` / `lifecycle` is invoked |
 
 ## How it works in Antigravity
 
-### Architecture & Fail-Closed Enforcement
+### Architecture & Enforcement
 
 ```mermaid
 flowchart LR
@@ -64,6 +64,8 @@ sequenceDiagram
     participant H as PreToolUse Hook
     participant R as truedev_workflow.py
 
+    A->>R: gate --step X (the work of the step is done)
+    R->>R: Record head_sha + tree_sha
     A->>H: edit_file / write_file / mcp_* (while gate open)
     H->>R: Check .truedev/, PLUGIN_ROOT, gate state
     R-->>H: Gate open -> exit 0 + {"decision": "deny"}
@@ -71,25 +73,37 @@ sequenceDiagram
 
     A->>U: Present evidence & ask for explicit approval
     U-->>A: Approves gate
-    A->>H: run_command: truedev_workflow.py approve --user-confirmed
+    A->>H: run_command: truedev_workflow.py approve --step X --user-confirmed
     H-->>U: decision: "force_ask" (UI confirmation)
     U-->>R: Confirmed
     R->>R: Verify head_sha + tree_sha (temp GIT_INDEX_FILE)
     R-->>A: Advance to next step
 ```
 
-- **Fail-closed `PreToolUse` (`exit 0` + `{"decision": "deny"}`)**: In Antigravity, non-zero hook exit codes fail open. On any gate, compact checkpoint, or hook error, `PreToolUse` exits `0` with `decision: "deny"`.
-- **Full tool & bypass coverage**: Intercepts file edits (`edit_file`, `write_file`), shell commands (`run_command`), subagents/swarms (`invoke_subagent`, `define_subagent`, `send_message`, `post_message`, `swarm`, `run_workflow`), background tasks/schedules (`manage_task`, `schedule`), eager/lazy MCP (`call_mcp_tool`, `mcp_.*`), image generation, and browser actions.
-- **Unconditional state & plugin protection**: Direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
-- **Multi-workspace & worktree aware**: Resolves `.truedev/` across `cwd`, `workspacePaths`, target `Path` arguments, and linked `git worktree` checkouts.
-- **Compact checkpoint after `PLAN`**: Sets `awaiting_compact = true` and records `plan_conversation_id`. Opens a fresh non-subagent session (auto-released by `SessionStart` on first user input) or releases manually after `/compact` with `skip-compact --user-confirmed`.
-- **Tree integrity check**: Captures `head_sha` + `tree_sha` via a temporary `GIT_INDEX_FILE` and `git write-tree` when a gate opens; `approve` refuses to pass if anything changed unless `--accept-changes` is explicitly passed.
+- **Work first, then the gate**: every step starts `in_progress`, when files can be changed. `gate --step X` says the work of a gate step is done, records the tree and locks changes. `approve` moves on; `reopen` sends the step back to work. Both need the user.
+- **Fail-closed `PreToolUse` (`exit 0` + `{"decision": "deny"}`)**: In Antigravity, non-zero hook exit codes fail open. On any gate, compact checkpoint, or hook error, `PreToolUse` exits `0` with `decision: "deny"`. `Stop` and `SessionStart` only remind: if they fail, they stay silent.
+- **Tool coverage**: Intercepts file edits (`edit_file`, `write_file`), shell commands (`run_command`), subagents/swarms (`invoke_subagent`, `define_subagent`, `send_message`, `post_message`, `swarm`, `run_workflow`), background tasks/schedules (`manage_task`, `schedule`), eager/lazy MCP (`call_mcp_tool`, `mcp_.*`), image generation, and browser actions.
+- **User decisions are asked for in the UI**: `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
+- **State & plugin protection**: While a workflow is active, direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
+- **Checked state file**: `.truedev/*.json` may come from somebody else's repository, so its fields are checked and none of its free text reaches a system message. A damaged file blocks changes; `abandon --user-confirmed` sets it aside.
+- **Multi-workspace & worktree aware**: The guard looks for `.truedev/` across `cwd`, `workspacePaths`, target `Path` arguments, and linked `git worktree` checkouts, so an open gate covers all of them. Commands, `Stop` and `SessionStart` work only with the checkout they run in.
+- **Bound to a branch**: `finish`, `gate`, `approve`, `reopen` and `skip` refuse on a branch other than the one the workflow was started on; `recover --user-confirmed` rebinds it.
+- **Compact checkpoint after `PLAN`**: Sets `awaiting_compact = true` and blocks changes. Release it with `skip-compact --user-confirmed` after `/compact`. A new non-subagent session releases it by itself only if Antigravity passed `ANTIGRAVITY_CONVERSATION_ID` to the `finish --step PLAN` command; the output of that command says which case it is.
+- **Tree integrity check**: Captures `head_sha` + `tree_sha` via a temporary `GIT_INDEX_FILE` and `git write-tree` when a gate opens; `approve` refuses to pass if anything changed, or if the tree could not be checked (`integrity_ok: null` in `status`), unless `--accept-changes` is explicitly passed. Ignored files are not covered, and of a nested repository or submodule only its commit is. Hashing leaves unreferenced objects in `.git/objects`; `git gc` prunes them later.
+
+### What it does not promise
+
+This is a guard against an agent that drifts, not a sandbox. Between gates the agent has an ordinary shell and could reach the state in roundabout ways; at an open gate the hook sees only what Antigravity sends it. If the hook cannot start or takes longer than 15 seconds, Antigravity lets the tool run.
+
+The hook contract used here (hooks run in the plugin folder through `cmd /c` or `sh -c`; `cwd`, `workspacePaths`, `conversationId`, `toolCall.args.CommandLine`) follows the documentation shipped with Antigravity. The tests send such payloads to the hook; they do not run Antigravity itself. File tools are recognized by the names in the `hooks.json` matcher and the fields `Path`, `path` and `TargetFile`, the working directory of a call by `Cwd`; that documentation does not list them, so they are unverified.
 
 ## Requirements
 
 - Antigravity with plugin & hook support
 - Git
-- Python 3.9+ (standard library only, no third-party dependencies)
+- Python 3.9+ (standard library only, no third-party dependencies), available as `python` or `python3`
+- Tested on Windows. The hooks also try `python3`, so macOS and Linux should work, but nobody has tested them there yet
+- A plugin path made of letters, digits, spaces and `. _ - + ~`: the hook does not recognize the runner under a path with brackets, quotes or `&`
 
 ## Install
 
@@ -105,20 +119,29 @@ Start a new Antigravity session so the hooks, skills, and rules load.
 
 ## Runner commands
 
-```powershell
-$RUNNER = "$HOME\.gemini\config\plugins\truedev-agy-workflow\scripts\truedev_workflow.py"
+`<RUNNER>` is the literal absolute path of the script, for example `C:\Users\<you>\.gemini\config\plugins\truedev-agy-workflow\scripts\truedev_workflow.py`. While a workflow is active, the hook accepts the runner only as one plain command with that path in double quotes: no variables, brackets, pipes or single quotes. `python3` and `py -3` work as well, and `--repo "<path>"` may stand before the command.
 
-python $RUNNER detect
-python $RUNNER status
-python $RUNNER init --workflow project-init
-python $RUNNER init --workflow lifecycle --slice docs/plan/slice-001-example.md
-python $RUNNER inspect git-status
-python $RUNNER inspect git-diff
-python $RUNNER finish --step CONTEXT_CHECK
-python $RUNNER approve --step SCOPE --user-confirmed
-python $RUNNER skip --step COMPONENTS --reason non-ui
-python $RUNNER skip-compact --user-confirmed
+```text
+python "<RUNNER>" detect
+python "<RUNNER>" status
+python "<RUNNER>" init --workflow project-init
+python "<RUNNER>" init --workflow lifecycle --slice docs/plan/slice-001-example.md
+python "<RUNNER>" inspect git-status
+python "<RUNNER>" inspect git-diff
+python "<RUNNER>" inspect file docs/PRD.md
+python "<RUNNER>" finish --step CONTEXT_CHECK
+python "<RUNNER>" gate --step SCOPE
+python "<RUNNER>" approve --step SCOPE --user-confirmed
+python "<RUNNER>" reopen --step SCOPE --user-confirmed
+python "<RUNNER>" skip --step COMPONENTS --reason non-ui
+python "<RUNNER>" skip-compact --user-confirmed
+python "<RUNNER>" recover --user-confirmed
+python "<RUNNER>" abandon --workflow lifecycle --user-confirmed
 ```
+
+## Updating from 0.1.0
+
+Version 0.1.0 opened a gate on entering a step, before its document could be written. A workflow it left at such a gate stays locked, and `status` shows in `next_action` how to go on: if the work of the step is missing, `reopen --step X --user-confirmed`, do it, then `gate --step X`; if it is there, `approve` as usual.
 
 ## Tests
 
