@@ -534,7 +534,7 @@ class TestCompactCheckpoint(WorkflowCase):
 
 
 class TestDecisionNeedsTheUsersWord(WorkflowCase):
-    """In Turbo mode Antigravity does not show the question of the hook, so the agent could decide by itself."""
+    """`agy -p` with always-proceed does not show the question of the hook, so the agent could decide by itself."""
 
     GATE = "2026-12-26T10:00:00+00:00"
 
