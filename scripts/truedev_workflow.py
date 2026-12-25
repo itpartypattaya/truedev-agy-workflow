@@ -581,6 +581,7 @@ def cmd_status(repo_root: Path) -> dict[str, Any]:
         integrity, detail = "no open gate", ""
         if state["status"] == "awaiting_approval":
             integrity, detail = check_integrity(repo_root, state["integrity"])
+        branch_ok = _on_recorded_branch(repo_root, state)
         items.append(
             {
                 "workflow": wf_name,
@@ -590,12 +591,14 @@ def cmd_status(repo_root: Path) -> dict[str, Any]:
                 "awaiting_compact": state["awaiting_compact"],
                 "slice": state["slice"],
                 "branch": state["branch"],
-                "branch_ok": _on_recorded_branch(repo_root, state),
+                "branch_ok": branch_ok,
                 "integrity": integrity,
                 "integrity_detail": detail,
                 # null means "not checked", which is not the same as true
                 "integrity_ok": {"intact": True, "changed": False}.get(integrity),
-                "next_action": _next_action(state),
+                "next_action": _next_action(state)
+                if branch_ok
+                else f"Switch back to branch '{state['branch']}', or ask the user and run: recover --user-confirmed",
             }
         )
     return {
@@ -1065,7 +1068,8 @@ def cmd_hook_session_start() -> int:
         payload = _read_hook_payload()
         conv_id = str(payload.get("conversationId", "")).strip()
         last_input = str(payload.get("lastUserInput", "")).strip()
-        is_subagent = bool(payload.get("parentConversationId"))
+        # A subagent has its own conversationId and the rootConversationId of the user's session.
+        is_subagent = str(payload.get("rootConversationId") or conv_id).strip() != conv_id
         lines: list[str] = []
 
         for root in _collect_candidate_roots(payload):

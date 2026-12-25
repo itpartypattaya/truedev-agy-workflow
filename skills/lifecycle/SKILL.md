@@ -13,6 +13,8 @@ description: Walk one slice through CONTEXT_CHECK, SCOPE, PLAN, COMPONENTS, IMPL
 
 Every step starts `in_progress`: files can be changed. A step without a gate ends with `finish`. A gate step ends with `gate` (the work is done, files are locked, the user decides) and then `approve`. The `next_action` field in the output of every command says what the workflow is waiting for.
 
+Run runner commands one at a time, never in one batch with other tool calls: read the result, then decide on the next one. `finish` and `gate` say that the work is done, so they come after its result, not together with it. For example, run the tests, read their output, and only then `finish --step TEST`.
+
 ## Procedure
 
 1. Run `python "<RUNNER>" status` (and `python "<RUNNER>" detect` if starting fresh). Ensure `.truedev/` is listed in `.gitignore`.

@@ -13,6 +13,8 @@ description: Turn a specification into requirements, PRD, architecture decisions
 
 Steps with a user gate: `PRD`, `ARCHITECTURE`, `PLANNING`, `DECOMPOSITION`, `FINALIZE`. Each starts `in_progress`, so its document can be written; `gate` then locks the files and waits for the user.
 
+Run runner commands one at a time, never in one batch with other tool calls: read the result, then decide on the next one. `finish` and `gate` say that the work is done, so they come after its result, not together with it.
+
 ## Procedure
 
 1. Run `python "<RUNNER>" detect` and `python "<RUNNER>" status` first. Ensure `.truedev/` is listed in `.gitignore`.

@@ -154,12 +154,13 @@ class TestHooksContract(unittest.TestCase):
             finally:
                 os.environ.pop("ANTIGRAVITY_CONVERSATION_ID", None)
 
-            # Subagent SessionStart must NOT release awaiting_compact
+            # Subagent SessionStart must NOT release awaiting_compact. Antigravity marks a subagent by a
+            # rootConversationId that differs from its own conversationId (seen in agy 1.6.4).
             subagent_start = json.dumps(
                 {
                     "cwd": str(repo),
                     "conversationId": "sub-conv",
-                    "parentConversationId": "plan-conv",
+                    "rootConversationId": "plan-conv",
                     "lastUserInput": "do something",
                 }
             )
@@ -172,6 +173,7 @@ class TestHooksContract(unittest.TestCase):
                 {
                     "cwd": str(repo),
                     "conversationId": "impl-conv",
+                    "rootConversationId": "impl-conv",
                     "lastUserInput": "continue slice",
                 }
             )
