@@ -180,4 +180,4 @@ agy plugin validate . --strict
 
 ## License
 
-[MIT](LICENSE). The workflow follows [bergant-workflow](https://github.com/UnBergant/bergant-workflow) by Igor Druzhinin, whose copyright notice is kept in the license.
+[MIT](LICENSE).
