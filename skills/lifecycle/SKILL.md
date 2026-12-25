@@ -38,6 +38,6 @@ Run runner commands one at a time, never in one batch with other tool calls: rea
 
 ## When something is stuck
 
-- Another branch is checked out: switch back, or, with the user's consent, `python "<RUNNER>" recover --user-confirmed` binds the workflow to the current branch.
+- Another branch is checked out: switch back, or, with the user's consent, `python "<RUNNER>" recover --user-confirmed` binds the workflow to the current branch. It does not accept changed files: `approve` still checks them.
 - The state file is damaged, or the slice is given up: with the user's consent, `python "<RUNNER>" abandon --workflow lifecycle --user-confirmed` moves the state to `.truedev/archive/`.
 - `next_action` says that the gate was opened by version 0.1.0: follow it. That version opened gates before the work of the step could be done.

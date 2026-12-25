@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -52,6 +53,17 @@ def _run_hook_cmd(command: str, payload: str) -> subprocess.CompletedProcess[str
 
 
 class TestHooksContract(unittest.TestCase):
+    def test_antigravity_calls_the_hook_for_every_tool_that_changes_something(self) -> None:
+        matcher = HOOKS_JSON["truedev-agy-workflow"]["PreToolUse"][0]["matcher"]
+        # Names seen in Antigravity transcripts and in the payloads of live runs.
+        for name in (
+            "run_command", "write_file", "edit_file", "write_to_file", "replace_file_content",
+            "multi_replace_file_content", "invoke_subagent", "define_subagent", "run_workflow", "send_message",
+            "manage_task", "schedule", "generate_image", "call_mcp_tool", "mcp_holographic_memory_add", "browser_click",
+        ):
+            self.assertRegex(name, re.compile(matcher))
+        self.assertNotRegex("read_file", re.compile(matcher))
+
     def test_pre_tool_fail_closed_with_exit_zero_on_bad_json(self) -> None:
         cmd = HOOKS_JSON["truedev-agy-workflow"]["PreToolUse"][0]["hooks"][0]["command"]
         proc = _run_hook_cmd(cmd, "{not valid json")
@@ -182,9 +194,16 @@ class TestHooksContract(unittest.TestCase):
             self.assertIn("injectSteps", json.loads(proc.stdout))
             self.assertFalse(td.read_json(repo / ".truedev" / "lifecycle.json")["awaiting_compact"])
 
-            # Stop returns {} on continuationActive=True
-            stop_payload = json.dumps({"cwd": str(repo), "continuationActive": True, "terminationReason": "NO_TOOL_CALL"})
-            self.assertEqual(json.loads(_run_hook_cmd(stop_cmd, stop_payload).stdout), {})
+            # On another branch Stop speaks once; it stays silent when its own reminder is being handled,
+            # and when the turn did not end by itself.
+            _git(repo, "switch", "-c", "elsewhere")
+            for active, reason, speaks in (
+                (False, "NO_TOOL_CALL", True), (True, "NO_TOOL_CALL", False), (False, "USER_CANCELED", False),
+            ):
+                stop_payload = json.dumps({"cwd": str(repo), "continuationActive": active, "terminationReason": reason})
+                proc = _run_hook_cmd(stop_cmd, stop_payload)
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual("decision" in json.loads(proc.stdout), speaks, msg=f"{active} {reason}")
 
 
 if __name__ == "__main__":

@@ -100,8 +100,8 @@ sequenceDiagram
 - **User decisions are asked for in the UI** (unless Antigravity is set to skip all questions, see below): `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
 - **State & plugin protection**: While a workflow is active, direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
 - **Checked state file**: `.truedev/*.json` may come from somebody else's repository, so its fields are checked and none of its free text reaches a system message. A damaged file blocks changes; `abandon --user-confirmed` sets it aside.
-- **Multi-workspace & worktree aware**: The guard looks for `.truedev/` across `cwd`, `workspacePaths`, target `Path` arguments, and linked `git worktree` checkouts, so an open gate covers all of them. Commands, `Stop` and `SessionStart` work only with the checkout they run in.
-- **Bound to a branch**: `finish`, `gate`, `approve`, `reopen` and `skip` refuse on a branch other than the one the workflow was started on; `recover --user-confirmed` rebinds it.
+- **Multi-workspace & worktree aware**: The guard looks for `.truedev/` across `cwd`, `workspacePaths`, target `Path` arguments, and linked `git worktree` checkouts, so an open gate covers all of them. If the workspace is a folder that holds several repositories, a call that names none of them is refused while a gate is open in one of them. Commands, `Stop` and `SessionStart` work only with the checkout they run in.
+- **Bound to a branch**: `finish`, `gate`, `approve`, `reopen` and `skip` refuse on a branch other than the one the workflow was started on; `recover --user-confirmed` rebinds it. It does not accept changed files: if they differ from the snapshot of an open gate, `approve` still needs `--accept-changes`.
 - **Compact checkpoint after `PLAN`**: Sets `awaiting_compact = true` and blocks changes. Release it with `skip-compact --user-confirmed` after `/compact`. A new non-subagent session releases it by itself only if Antigravity passed `ANTIGRAVITY_CONVERSATION_ID` to the `finish --step PLAN` command; the output of that command says which case it is.
 - **Tree integrity check**: Captures `head_sha` + `tree_sha` via a temporary `GIT_INDEX_FILE` and `git write-tree` when a gate opens; `approve` refuses to pass if anything changed, or if the tree could not be checked (`integrity_ok: null` in `status`), unless `--accept-changes` is explicitly passed. Ignored files are not covered, and of a nested repository or submodule only its commit is. Hashing leaves unreferenced objects in `.git/objects`; `git gc` prunes them later.
 
@@ -109,16 +109,19 @@ sequenceDiagram
 
 This is a guard against an agent that drifts, not a sandbox. Between gates the agent has an ordinary shell and could reach the state in roundabout ways; at an open gate the hook sees only what Antigravity sends it. If the hook cannot start or takes longer than 15 seconds, Antigravity lets the tool run.
 
+The hook sees one call at a time. If the agent sends `gate` or `finish --step PLAN` in one batch with an edit, the edit may pass before the lock is set; the skills tell it to run runner commands one by one. The plugin cannot guard work on its own source: it protects its own folder.
+
 **Keep permission questions on.** With `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself.
 
 ### What was tested live
 
-Version 0.2.0 was run inside Antigravity CLI 1.6.4 on Windows, with Gemini models:
+Versions 0.2.0 and 0.2.1 were run inside Antigravity CLI 1.6.4 on Windows, with Gemini models:
 
 - a slice from start to archive, with the compact checkpoint released by a new session, and `project-init` through its first two gates;
 - at an open gate: writing and editing files, shell commands, a branch switch, a subagent and a direct edit of `.truedev/` were all refused, reading was allowed;
 - the confirmation of `approve`: "Deny" leaves the gate closed, and there is no "always allow" choice;
-- the `Stop` reminder on another branch, and hooks inside a subagent.
+- the `Stop` reminder on another branch, and hooks inside a subagent;
+- a gate seen from the parent folder, and `recover` followed by `approve` with changed files (refused).
 
 Not tested live: the desktop app and the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
 
@@ -128,7 +131,7 @@ Not tested live: the desktop app and the IDE, macOS and Linux, MCP and browser t
 - Git
 - Python 3.9+ (standard library only, no third-party dependencies), available as `python` or `python3`
 - Tested on Windows. The hooks also try `python3`, so macOS and Linux should work, but nobody has tested them there yet
-- A plugin path made of letters, digits, spaces and `. _ - + ~`: the hook does not recognize the runner under a path with brackets, quotes or `&`
+- Paths without shell characters such as `$`, `%`, `!`, `;`, `{` and backticks, for the plugin and for the arguments of the runner: the hook refuses such a command
 
 ## Install and update
 

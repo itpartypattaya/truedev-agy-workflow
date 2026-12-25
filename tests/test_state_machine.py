@@ -153,9 +153,10 @@ class TestStateMachine(unittest.TestCase):
             _git(repo, "worktree", "add", "-b", "feat/wt", str(wt))
             td.cmd_init(repo, "project-init")
             td.cmd_finish(repo, "INPUT_VALIDATION")
+            td.cmd_gate(repo, "PRD")
             wfs = td.active_workflows(wt)
             self.assertEqual(len(wfs), 1)
-            self.assertEqual(wfs[0][2]["step"], "PRD")
+            self.assertEqual((wfs[0][2]["step"], wfs[0][2]["status"]), ("PRD", "awaiting_approval"))
 
 
 if __name__ == "__main__":

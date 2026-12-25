@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 RUNNER = PLUGIN_DIR / "scripts" / "truedev_workflow.py"
@@ -210,6 +212,8 @@ class TestRunnerCommands(WorkflowCase):
             f'python "{repo / "tools" / "truedev_workflow.py"}" status',
             f'python -c "import os" "{RUNNER}" status',
             f'python "{RUNNER}" status (Remove-Item a.txt)',
+            f'python "{RUNNER}" status & rm a.txt',
+            f'python "{RUNNER}" status "a" & rm "a.txt"',
             f'python "{RUNNER}" status {{Remove-Item a.txt}}',
             f'python "{RUNNER}" inspect file "$(Remove-Item a.txt)"',
             f'python "{RUNNER}" status @args',
@@ -224,6 +228,34 @@ class TestRunnerCommands(WorkflowCase):
         ):
             with self.subTest(command):
                 self.assertEqual(on_command(repo, command)["decision"], "deny")
+
+    def test_file_names_of_web_frameworks_can_be_inspected_at_a_gate(self) -> None:
+        # Inside double quotes these characters are plain text in PowerShell and in sh.
+        repo = self.at_open_scope_gate()
+        for path in ("src/app/(auth)/login/page.tsx", "src/pages/[slug].astro", "docs/O'Brien & co.md"):
+            with self.subTest(path):
+                self.assertEqual(on_command(repo, f'python "{RUNNER}" inspect file "{path}"')["decision"], "allow")
+
+    def test_the_diff_shown_at_a_gate_includes_staged_changes(self) -> None:
+        repo = make_repo(self.tmp)
+        (repo / "a.txt").write_text("staged change\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        self.assertIn("+staged change", self.ok(repo, "inspect", "git-diff")["stdout"])
+        unborn = make_repo(self.tmp, "unborn", commit=False)
+        git(unborn, "add", "a.txt")
+        self.assertIn("a.txt", self.ok(unborn, "inspect", "git-diff")["stdout"])
+
+    def test_two_active_workflows_are_told_apart_by_the_step(self) -> None:
+        repo = make_repo(self.tmp)
+        self.ok(repo, "init", "--workflow", "project-init")
+        self.ok(repo, "init", "--workflow", "lifecycle", "--slice", SLICE)
+        # exactly the commands that next_action advises
+        self.assertEqual(self.ok(repo, "finish", "--step", "INPUT_VALIDATION")["step"], "PRD")
+        self.assertEqual(self.ok(repo, "finish", "--step", "CONTEXT_CHECK")["step"], "SCOPE")
+        self.ok(repo, "gate", "--step", "SCOPE")
+        self.ok(repo, "approve", "--step", "SCOPE", "--user-confirmed")
+        self.ok(repo, "finish", "--step", "PLAN")
+        self.ok(repo, "skip-compact", "--user-confirmed")
 
     def test_refusal_shows_a_command_the_hook_accepts(self) -> None:
         repo = make_repo(self.tmp)
@@ -291,6 +323,32 @@ class TestStateFile(WorkflowCase):
                 self.assertFalse(path.exists())
                 self.assertEqual(on_write(repo, repo / "a.txt")["decision"], "allow")
 
+    def test_damaged_state_can_be_abandoned_under_a_path_with_brackets(self) -> None:
+        repo = make_repo(self.tmp, "my app (v2)")
+        self.put_state(repo, "{")
+        command = on_write(repo, repo / "a.txt")["reason"].split("consent: ", 1)[1]
+        self.assertEqual(on_command(repo, command)["decision"], "force_ask")
+
+    def test_only_links_are_refused_as_a_state_folder(self) -> None:
+        # OneDrive marks an ordinary synced folder with a reparse tag too; only a tag with the
+        # name-surrogate bit (symlink, junction) leads to another place.
+        folder = self.tmp / ".truedev"
+        folder.mkdir()
+        for tag, expected in ((0x9000601A, False), (0xA0000003, True), (0xA000000C, True)):
+            info = SimpleNamespace(st_mode=0o040777, st_file_attributes=0x410, st_reparse_tag=tag)
+            with self.subTest(hex(tag)), mock.patch.object(td.os, "lstat", return_value=info):
+                self.assertEqual(td._is_reparse_point(folder), expected)
+
+    @unittest.skipUnless(os.name == "nt", "junctions exist on Windows only")
+    def test_junction_is_refused_even_when_its_target_is_gone(self) -> None:
+        target, link = self.tmp / "target", self.tmp / "link"
+        target.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
+        self.addCleanup(lambda: os.rmdir(link))
+        self.assertTrue(td._is_reparse_point(link))
+        target.rmdir()
+        self.assertTrue(td._is_reparse_point(link))
+
     def test_slice_must_stay_inside_the_repository(self) -> None:
         repo = make_repo(self.tmp)
         for value in ("../x.md", str(self.tmp / "x.md"), "/etc/x.md", "docs/a\nb.md"):
@@ -311,6 +369,11 @@ class TestStateFile(WorkflowCase):
         self.assertEqual(
             hook("pre-tool", config, workspacePaths=[str(repo), str(config)], toolCall=call)["decision"], "deny"
         )
+        global_hooks = Path.home() / ".gemini" / "config" / "hooks.json"
+        self.assertEqual(on_command(repo, f'Remove-Item "{global_hooks}"')["decision"], "deny")
+        # A project may have a hooks.json of its own.
+        for command in ("git add .agents/hooks.json", "git diff -- hooks.json"):
+            self.assertEqual(on_command(repo, command)["decision"], "allow", msg=command)
         # The hook process runs in the plugin folder; these are files of the project.
         for path in ("src/app.py", "README.md", "scripts/truedev_helper.py"):
             self.assertEqual(on_write(repo, path)["decision"], "allow", msg=path)
@@ -370,7 +433,39 @@ class TestIntegrity(WorkflowCase):
         self.assertIn("did not finish", result["error"])
 
 
+class TestParentFolderAsWorkspace(WorkflowCase):
+    """Antigravity is opened in a folder that holds several repositories."""
+
+    def test_open_gate_is_seen_from_the_parent_folder(self) -> None:
+        projects = self.tmp / "projects"
+        projects.mkdir()
+        gated = self.at_open_scope_gate("projects/gated")
+        other = make_repo(projects, "other")
+        subagent = {"name": "invoke_subagent", "args": {"Prompt": "edit gated/a.txt", "Role": "x", "TypeName": "self"}}
+        for denied in (
+            on_command(projects, "cd gated; Remove-Item a.txt"),
+            hook("pre-tool", projects, toolCall=subagent),
+        ):
+            self.assertEqual(denied["decision"], "deny")
+            self.assertIn(f'--repo "{gated}"', denied["reason"])
+        # Work that names another repository goes on.
+        self.assertEqual(on_write(projects, other / "a.txt")["decision"], "allow")
+        call = {"name": "run_command", "args": {"CommandLine": "git status", "Cwd": "other"}}
+        self.assertEqual(hook("pre-tool", projects, toolCall=call)["decision"], "allow")
+        self.ok(gated, "approve", "--step", "SCOPE", "--user-confirmed")
+        self.assertEqual(on_command(projects, "cd gated; Remove-Item a.txt")["decision"], "allow")
+
+
 class TestBranchesAndWorktrees(WorkflowCase):
+    def test_recover_does_not_accept_changed_files(self) -> None:
+        repo = self.at_open_scope_gate()
+        (repo / "a.txt").write_text("changed after the gate\n", encoding="utf-8")
+        self.assertIn("integrity changed", self.refused(repo, "approve", "--step", "SCOPE", "--user-confirmed"))
+        self.ok(repo, "recover", "--user-confirmed")
+        self.assertIn("integrity changed", self.refused(repo, "approve", "--step", "SCOPE", "--user-confirmed"))
+        self.ok(repo, "approve", "--step", "SCOPE", "--user-confirmed", "--accept-changes")
+        self.assertEqual(self.state(repo)["history"][-1]["integrity"], "changed")
+
     def test_worktrees_do_not_touch_each_other(self) -> None:
         main = make_repo(self.tmp)
         linked = self.tmp / "linked"
@@ -393,7 +488,7 @@ class TestBranchesAndWorktrees(WorkflowCase):
         self.ok(linked, "gate", "--step", "SCOPE")
         denied = on_write(main, main / "a.txt")
         self.assertEqual(denied["decision"], "deny")
-        self.assertIn("linked", denied["reason"])
+        self.assertIn(f'--repo "{linked}"', denied["reason"])  # the advice has to work from here
 
     def test_other_branch_stops_transitions_until_recover(self) -> None:
         repo = self.at_open_scope_gate()
@@ -430,6 +525,8 @@ class TestCompactCheckpoint(WorkflowCase):
     def test_with_conversation_id_a_new_session_releases_it(self) -> None:
         repo, out = self.finish_plan("plan")
         self.assertNotIn("NOT", out["next_action"])
+        hook("session-start", repo, conversationId="next", lastUserInput=None)
+        self.assertTrue(self.state(repo)["awaiting_compact"])
         hook("session-start", repo, conversationId="plan", lastUserInput="same session")
         self.assertTrue(self.state(repo)["awaiting_compact"])
         hook("session-start", repo, conversationId="next", lastUserInput="go on")

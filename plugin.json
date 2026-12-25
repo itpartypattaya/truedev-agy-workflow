@@ -1,7 +1,7 @@
 {
   "name": "truedev-agy-workflow",
   "displayName": "TrueDev Workflow",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Gated, file-backed product and engineering workflow for Antigravity with fail-closed hooks.",
   "logo": "assets/logo.svg",
   "author": {
