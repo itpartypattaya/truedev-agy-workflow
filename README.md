@@ -97,7 +97,7 @@ sequenceDiagram
 - **Work first, then the gate**: every step starts `in_progress`, when files can be changed. `gate --step X` says the work of a gate step is done, records the tree and locks changes. `approve` moves on; `reopen` sends the step back to work. Both need the user.
 - **Fail-closed `PreToolUse` (`exit 0` + `{"decision": "deny"}`)**: In Antigravity, non-zero hook exit codes fail open. On any gate, compact checkpoint, or hook error, `PreToolUse` exits `0` with `decision: "deny"`. `Stop` and `SessionStart` only remind: if they fail, they stay silent.
 - **Tool coverage**: Intercepts file edits (`edit_file`, `write_file`), shell commands (`run_command`), subagents/swarms (`invoke_subagent`, `define_subagent`, `send_message`, `post_message`, `swarm`, `run_workflow`), background tasks/schedules (`manage_task`, `schedule`), eager/lazy MCP (`call_mcp_tool`, `mcp_.*`), image generation, and browser actions.
-- **User decisions are asked for in the UI** (unless Antigravity is set to skip all questions, see below): `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
+- **User decisions are asked for in the UI** (except in headless runs that skip all questions, see below): `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
 - **A decision needs your word**: while a gate or the compact checkpoint is open, these commands are refused until you have written in the conversation, or answered a question of the agent, after it was opened. A subagent can never decide. The hook reads the time from the conversation log of Antigravity (`transcriptPath`); if it cannot, it asks for the confirmation as usual.
 - **State & plugin protection**: While a workflow is active, direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
 - **Checked state file**: `.truedev/*.json` may come from somebody else's repository, so its fields are checked and none of its free text reaches a system message. A damaged file blocks changes; `abandon --user-confirmed` sets it aside.
@@ -112,7 +112,7 @@ This is a guard against an agent that drifts, not a sandbox. Between gates the a
 
 The hook sees one call at a time. If the agent sends `gate` or `finish --step PLAN` in one batch with an edit, the edit may pass before the lock is set; the skills tell it to run runner commands one by one. The plugin cannot guard work on its own source: it protects its own folder.
 
-**Keep permission questions on.** In the Turbo mode of the desktop app, and with `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` in the CLI, Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, and the agent cannot approve it in the turn that opened it: the hook refuses until you have written something after that. But it does not read what you wrote: if you ask for changes and the agent approves anyway, only the question would stop it. In the desktop app the menu under the message field switches a conversation from Turbo to the mode that asks for confirmation.
+**Where nobody is asked.** The headless mode `agy -p` with `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` runs `approve --user-confirmed` without a question, although the hook demands one. An open gate still blocks edits and commands there, and the agent cannot approve it in the turn that opened it: the hook refuses until you have written something after that. But it does not read what you wrote: if you ask for changes and the agent approves anyway, only the question would stop it. The desktop app shows the question in Turbo mode too: Turbo runs ordinary commands without asking, but not the decisions about a gate.
 
 ### What was tested live
 
@@ -125,11 +125,11 @@ Versions 0.2.0 to 0.3.0 were run inside Antigravity CLI 1.6.4 on Windows, with G
 - a gate seen from the parent folder, and `recover` followed by `approve` with changed files (refused);
 - with `always-proceed`: `approve` in the turn that opened the gate (refused), and after the next message (done).
 
-In the desktop app 2.43.1 on Windows, version 0.2.1:
+In the desktop app 2.43.1 on Windows, versions 0.2.1 and 0.3.0:
 
 - at an open gate, writing and editing a file, a command and a subagent were refused, reading was allowed;
 - when questions are on, `approve` shows the plugin's explanation and only a one-time "yes"; unanswered, it waited, and a refusal left the gate closed;
-- in Turbo mode `approve` ran without a question. Version 0.3.0 adds the check for your message; it was tested in the CLI, not yet in the app.
+- in Turbo mode with version 0.3.0: `approve` in the turn that opened the gate was refused; after a message, or an answer to a question of the agent, the app still showed the confirmation and waited for it.
 
 Not tested live: the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
 

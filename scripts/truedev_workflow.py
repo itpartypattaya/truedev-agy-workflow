@@ -1017,7 +1017,7 @@ def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         reason = _confirmation_reason(runner_args)
         if reason is None:
             return {"decision": "allow"}
-        # Antigravity does not show the question when its permission mode skips them all (Turbo), so
+        # `agy -p` does not show the question when its permission mode skips them all, so
         # a decision about an open gate also needs a word of the user that is newer than the gate.
         opened = _lock_opened_at(payload, runner_args)
         if opened:

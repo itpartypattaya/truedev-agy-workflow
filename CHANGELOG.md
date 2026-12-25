@@ -4,7 +4,7 @@
 
 ### Added
 
-- The agent can no longer approve its own gate when permission questions are off (Turbo in the desktop app, `always-proceed` in the CLI). While a gate or the compact checkpoint is open, `approve`, `reopen`, `skip-compact`, `abandon` and `recover` are refused until the user has written in the conversation, or answered a question of the agent, after it was opened. A subagent can never decide.
+- The agent can no longer approve its own gate in the turn that opened it, even where Antigravity does not ask for a confirmation (`agy -p` with `always-proceed`). The desktop app asks in every mode, Turbo included; the first notes of this release said otherwise. While a gate or the compact checkpoint is open, `approve`, `reopen`, `skip-compact`, `abandon` and `recover` are refused until the user has written in the conversation, or answered a question of the agent, after it was opened. A subagent can never decide.
 
 ### What you will notice
 
@@ -60,7 +60,7 @@ The first release tested inside a live Antigravity (CLI 1.6.4 on Windows).
 
 ### Known limits
 
-- With `--dangerously-skip-permissions` or `toolPermission: "always-proceed"` Antigravity does not show the confirmation the hook asks for. See "What it does not promise" in the README.
+- With `--dangerously-skip-permissions` or `toolPermission: "always-proceed"` `agy -p` does not show the confirmation the hook asks for. See "What it does not promise" in the README.
 
 ## 0.1.0 — 2026-12-07
 
