@@ -936,6 +936,62 @@ def _confirmation_reason(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _parse_time(value: Any) -> dt.datetime | None:
+    try:
+        parsed = dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _lock_opened_at(payload: dict[str, Any], args: argparse.Namespace) -> dt.datetime | None:
+    """When the gate or compact checkpoint that this command decides about was opened, if one is open."""
+    dirs = _payload_dirs(payload)
+    root = find_repo_root(Path(*dirs[:1], args.repo or "."))  # the checkout the runner will use
+    try:
+        workflows = own_workflows(root) if root else []
+    except WorkflowError:
+        return None  # damaged: only `abandon` works, and the user is asked about it
+    opened = []
+    for name, _path, state in workflows:
+        if args.workflow not in (None, name) or getattr(args, "step", state["step"]) != state["step"]:
+            continue
+        if state["awaiting_compact"]:
+            event, step = "finish", "PLAN"
+        elif state["status"] == "awaiting_approval":
+            event, step = "gate", state["step"]
+        else:
+            continue
+        opened += [_parse_time(e.get("at")) for e in state["history"] if (e.get("event"), e.get("step")) == (event, step)]
+    return max(filter(None, opened), default=None)
+
+
+def _user_spoke_at(payload: dict[str, Any]) -> dt.datetime | None:
+    """When the user last wrote or answered a question of the agent; None if the log does not tell.
+
+    Antigravity logs every step of a conversation as a line of JSON. The answer to `ask_question`
+    is the step after the call, with the text "A1: ...".
+    """
+    spoke, asked = None, False
+    try:
+        with open(str(payload.get("transcriptPath") or ""), encoding="utf-8", errors="replace") as log:
+            for line in log:
+                try:
+                    step = json.loads(line)
+                except ValueError:  # the last line may be half-written
+                    continue
+                if not isinstance(step, dict):
+                    continue
+                if step.get("type") == "PLANNER_RESPONSE":
+                    asked = any(c.get("name") == "ask_question" for c in step.get("tool_calls") or [])
+                answered = asked and step.get("type") == "GENERIC" and "\nA1: " in str(step.get("content"))
+                if answered or (step.get("type"), step.get("source")) == ("USER_INPUT", "USER_EXPLICIT"):
+                    spoke = _parse_time(step.get("created_at")) or spoke
+    except OSError:
+        return None
+    return spoke
+
+
 def _command_touches_protected(cmd_line: str) -> bool:
     low = cmd_line.lower()
     if ".gemini" in low and "hooks.json" in low:  # the global one; a project may have its own
@@ -959,7 +1015,24 @@ def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
     runner_args = _parse_runner_command(cmd_line)
     if runner_args is not None:
         reason = _confirmation_reason(runner_args)
-        return {"decision": "force_ask", "reason": reason} if reason else {"decision": "allow"}
+        if reason is None:
+            return {"decision": "allow"}
+        # Antigravity does not show the question when its permission mode skips them all (Turbo), so
+        # a decision about an open gate also needs a word of the user that is newer than the gate.
+        opened = _lock_opened_at(payload, runner_args)
+        if opened:
+            is_subagent = payload.get("rootConversationId") not in (None, "", payload.get("conversationId"))
+            spoke = _user_spoke_at(payload)
+            if is_subagent or (spoke and spoke <= opened):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"TrueDev: '{runner_args.command}' is the user's decision, and the user has not written "
+                        "anything since this gate or checkpoint was opened. Show the evidence, end your turn and "
+                        "wait for the answer."
+                    ),
+                }
+        return {"decision": "force_ask", "reason": reason}
 
     roots = _collect_candidate_roots(payload)
     # The workspace may be a folder that holds the repositories. A call that names none of them

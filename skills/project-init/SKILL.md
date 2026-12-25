@@ -24,7 +24,7 @@ Run runner commands one at a time, never in one batch with other tool calls: rea
 4. At each gate step (`PRD`, `ARCHITECTURE`, `PLANNING`, `DECOMPOSITION`, `FINALIZE`):
    - Draft or update the corresponding doc (`docs/PRD.md`, `docs/ARCHITECTURE.md`, `docs/PLAN.md`, `docs/plan/slice-NNN-*.md`).
    - Run `python "<RUNNER>" gate --step PRD` (with the current step). From here on files are locked.
-   - Stop and present a concise summary + file path to the user. Wait for explicit approval naming the step/document.
+   - Stop and present a concise summary + file path to the user. Wait for explicit approval naming the step/document. The hook refuses any decision about the gate until the user has written after it was opened, even if they told you beforehand to approve it yourself.
    - Approved: `python "<RUNNER>" approve --step PRD --user-confirmed`. Antigravity asks the user to confirm the command.
    - The user wants changes: `python "<RUNNER>" reopen --step PRD --user-confirmed`, make them, then run `gate` again.
    - `approve` refuses if files changed after the gate was opened, or if that could not be checked. Tell the user the reason; add `--accept-changes` only if they accept it.

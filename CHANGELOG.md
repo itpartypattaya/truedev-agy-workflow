@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-12-26
+
+### Added
+
+- The agent can no longer approve its own gate when permission questions are off (Turbo in the desktop app, `always-proceed` in the CLI). While a gate or the compact checkpoint is open, `approve`, `reopen`, `skip-compact`, `abandon` and `recover` are refused until the user has written in the conversation, or answered a question of the agent, after it was opened. A subagent can never decide.
+
+### What you will notice
+
+- **Every gate needs a message from you.** A request such as "do the whole slice and approve everything yourself" now stops at each gate. Any message continues the work.
+
+### Known limits
+
+- The hook checks that you wrote something, not what you wrote. If you ask for changes and the agent approves anyway, only the permission question of Antigravity stops it.
+- The time of your message comes from the conversation log of Antigravity, whose format is not documented. If the log cannot be read, the hook asks for a confirmation, as before.
+
 ## 0.2.1 — 2026-12-26
 
 Fixes from two independent reviews. Each one was reproduced first and has a test that fails without the fix.

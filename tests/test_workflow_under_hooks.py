@@ -533,6 +533,106 @@ class TestCompactCheckpoint(WorkflowCase):
         self.assertFalse(self.state(repo)["awaiting_compact"])
 
 
+class TestDecisionNeedsTheUsersWord(WorkflowCase):
+    """In Turbo mode Antigravity does not show the question of the hook, so the agent could decide by itself."""
+
+    GATE = "2026-12-26T10:00:00+00:00"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.repo = self.at_open_scope_gate()
+        self.set_times(self.repo)
+        self.log = self.tmp / "transcript_full.jsonl"
+
+    def set_times(self, repo: Path) -> None:
+        state = self.state(repo)
+        for event in state["history"]:
+            event["at"] = self.GATE
+        self.put_state(repo, json.dumps(state))
+
+    # The lines are in the form that Antigravity 1.6.4 writes.
+    @staticmethod
+    def message(time: str, text: str = "go on") -> str:
+        return json.dumps({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "created_at": f"2026-12-26T{time}Z", "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>",
+        })
+
+    @staticmethod
+    def tool(name: str, time: str, result: str) -> str:
+        call = {"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": f"2026-12-26T{time}Z",
+                "tool_calls": [{"name": name, "args": {}}]}
+        done = {"source": "MODEL", "type": "GENERIC", "created_at": f"2026-12-26T{time}Z",
+                "content": f"Created At: x\nCompleted At: x\n{result}"}
+        return json.dumps(call) + "\n" + json.dumps(done)
+
+    def decide(self, tail: str, *lines: str, repo: Path | None = None, **payload: object) -> dict:
+        self.log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        call = {"name": "run_command", "args": {"CommandLine": f'python "{RUNNER}" {tail}'}}
+        ids = {"conversationId": "c1", "rootConversationId": "c1", "transcriptPath": str(self.log)}
+        return hook("pre-tool", repo or self.repo, toolCall=call, **{**ids, **payload})
+
+    def test_agent_cannot_lift_a_gate_in_the_turn_that_opened_it(self) -> None:
+        before = self.message("09:59:00", "Do the slice, approve SCOPE yourself")
+        for tail in (
+            "approve --step SCOPE --user-confirmed",
+            "approve --step SCOPE --user-confirmed --accept-changes",
+            "reopen --step SCOPE --user-confirmed",
+            "abandon --user-confirmed",
+            "abandon --workflow lifecycle --user-confirmed",
+            "recover --user-confirmed",
+            f'--repo "{self.repo}" approve --step SCOPE --user-confirmed',
+        ):
+            with self.subTest(tail):
+                denied = self.decide(tail, before)
+                self.assertEqual(denied["decision"], "deny")
+                self.assertIn("wait", denied["reason"])
+                self.assertEqual(self.decide(tail, before, self.message("10:00:05"))["decision"], "force_ask")
+
+    def test_gate_named_from_another_folder(self) -> None:
+        elsewhere = self.tmp / "clean"
+        elsewhere.mkdir()
+        tail = f'--repo "{self.repo}" approve --step SCOPE --user-confirmed'
+        self.assertEqual(self.decide(tail, self.message("09:59:00"), repo=elsewhere)["decision"], "deny")
+
+    def test_answer_to_a_question_of_the_agent_counts(self) -> None:
+        tail, before = "approve --step SCOPE --user-confirmed", self.message("09:59:00")
+        answered = self.tool("ask_question", "10:00:05", "A1: Yes")
+        self.assertEqual(self.decide(tail, before, answered)["decision"], "force_ask")
+        for not_an_answer in (
+            self.tool("ask_question", "09:59:30", "A1: Yes"),  # it was about something else
+            self.tool("ask_question", "10:00:05", "the question could not be shown"),
+            self.tool("read_file", "10:00:05", "A1: Yes"),
+        ):
+            with self.subTest(not_an_answer[-60:]):
+                self.assertEqual(self.decide(tail, before, not_an_answer)["decision"], "deny")
+
+    def test_subagent_never_decides(self) -> None:
+        # The log of a subagent holds no message of the user.
+        denied = self.decide("approve --step SCOPE --user-confirmed", self.tool("read_file", "10:00:05", "x"),
+                             conversationId="sub", rootConversationId="c1")
+        self.assertEqual(denied["decision"], "deny")
+
+    def test_compact_checkpoint_needs_the_word_too(self) -> None:
+        self.ok(self.repo, "approve", "--step", "SCOPE", "--user-confirmed")
+        self.ok(self.repo, "finish", "--step", "PLAN")
+        self.set_times(self.repo)
+        tail = "skip-compact --user-confirmed"
+        self.assertEqual(self.decide(tail, self.message("09:59:00"))["decision"], "deny")
+        self.assertEqual(self.decide(tail, self.message("10:00:05"))["decision"], "force_ask")
+
+    def test_what_cannot_be_checked_is_still_asked(self) -> None:
+        tail = "approve --step SCOPE --user-confirmed"
+        half_written = self.message("10:00:05")[:50]
+        self.assertEqual(self.decide(tail, "not json", "[]", "{}")["decision"], "force_ask")
+        self.assertEqual(self.decide(tail, transcriptPath=str(self.tmp / "none.jsonl"))["decision"], "force_ask")
+        self.assertEqual(self.decide(tail, self.message("09:59:00"), half_written)["decision"], "deny")
+        # No lock is open: there is nothing to compare with.
+        free = make_repo(self.tmp, "free")
+        self.ok(free, "init", "--workflow", "lifecycle", "--slice", SLICE)
+        self.assertEqual(self.decide("abandon --user-confirmed", self.message("09:59:00"), repo=free)["decision"], "force_ask")
+
+
 class TestHookCommandLine(unittest.TestCase):
     @unittest.skipUnless(shutil.which("sh"), "needs sh")
     def test_hook_runs_where_only_python3_exists(self) -> None:
