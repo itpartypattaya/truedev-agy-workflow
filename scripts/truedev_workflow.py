@@ -71,9 +71,9 @@ SLICE_IN_CONTEXT_RE = re.compile(r"(?:[A-Za-z0-9._-]+/){0,6}slice-[A-Za-z0-9._-]
 
 # A runner call is one plain command: interpreter, quoted or bare script path, arguments.
 # The characters are an allowlist, so nothing in it can start a second command or be
-# expanded in PowerShell, cmd or sh. A backslash may not end an argument: it would escape
-# the quote or the space after it.
-_QUOTED = r'"[\w ./\\:=+~,?#@\-\u2013\u2014]*(?<!\\)"'
+# expanded in PowerShell or sh; brackets, ' and & are plain text only inside double quotes.
+# A backslash may not end an argument: it would escape the quote or the space after it.
+_QUOTED = r'"[\w ./\\:=+~,?#@()\[\]\'&\-\u2013\u2014]*(?<!\\)"'
 _ARGUMENT = r"(?:(?:--[a-z-]+=)?" + _QUOTED + r"|[\w./\\:=+~\-]+(?<!\\))"
 RUNNER_CALL_RE = re.compile(
     r"[ \t]*(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?(?:[ \t]+-3(?:\.\d+)?)?)"
@@ -115,17 +115,16 @@ def runner_command(*args: str) -> str:
 
 
 def _is_reparse_point(path: Path) -> bool:
-    """Detect symlinks and Windows NTFS junctions/reparse points."""
-    if not path.exists() and not path.is_symlink():
-        return False
-    if path.is_symlink():
-        return True
+    """Detect symlinks and NTFS junctions, broken ones included.
+
+    On Windows both carry a reparse tag with the name-surrogate bit. Other tags, such as
+    OneDrive's on every synced folder, do not lead to another place.
+    """
     try:
         st = os.lstat(path)
-        attrs = getattr(st, "st_file_attributes", 0)
-        return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
     except OSError:
         return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_reparse_tag", 0) & 0x20000000)
 
 
 def _run_git(
@@ -614,7 +613,8 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
         proc = _run_git(repo_root, ["status", "--porcelain=v1", "--untracked-files=all"])
         return {"stdout": proc.stdout}
     if sub == "git-diff":
-        proc = _run_git(repo_root, ["diff", "--no-ext-diff"])
+        base = "--cached" if get_head_sha(repo_root) == "UNBORN" else "HEAD"
+        proc = _run_git(repo_root, ["diff", "--no-ext-diff", base])
         return {"stdout": proc.stdout}
     if sub == "file":
         if not target:
@@ -645,6 +645,9 @@ def _get_single_workflow(repo_root: Path, workflow: str | None) -> tuple[Path, d
 
 def _load_step(repo_root: Path, workflow: str | None, step: str) -> tuple[Path, dict[str, Any]]:
     """Load the state for a step transition: right step, right branch, no open checkpoint."""
+    if workflow is None and len(own_workflows(repo_root)) > 1:
+        # No step name belongs to both workflows, so the step tells which one is meant.
+        workflow = next((name for name in WORKFLOW_FILES if step in _steps_and_gates(name)[0]), None)
     fpath, state = _get_single_workflow(repo_root, workflow)
     if state["awaiting_compact"]:
         raise WorkflowError(f"compact checkpoint is open after PLAN. {_next_action(state)}")
@@ -767,7 +770,7 @@ def cmd_skip_compact(repo_root: Path, user_confirmed: bool, workflow: str | None
     if not user_confirmed:
         raise WorkflowError("skip-compact requires --user-confirmed")
     with workflow_lock(repo_root):
-        fpath, state = _get_single_workflow(repo_root, workflow)
+        fpath, state = _get_single_workflow(repo_root, workflow or "lifecycle")  # only it has a checkpoint
         if not state.get("awaiting_compact"):
             raise WorkflowError("compact checkpoint is not open")
         state["awaiting_compact"] = False
@@ -804,8 +807,7 @@ def cmd_recover(repo_root: Path, user_confirmed: bool, workflow: str | None = No
         fpath, state = _get_single_workflow(repo_root, workflow)
         state["branch"] = get_current_branch(repo_root)
         state["head_sha"] = get_head_sha(repo_root)
-        if state.get("status") == "awaiting_approval":
-            state["integrity"] = compute_tree_fingerprint(repo_root)
+        # The snapshot of an open gate stays: files that differ need --accept-changes in approve.
         state["history"].append({"at": _utc_now(), "event": "recover"})
         atomic_write_json(fpath, state)
         return state
@@ -936,7 +938,9 @@ def _confirmation_reason(args: argparse.Namespace) -> str | None:
 
 def _command_touches_protected(cmd_line: str) -> bool:
     low = cmd_line.lower()
-    return any(tok in low for tok in (STATE_DIR_NAME, PROJECT_CONFIG_FILE, "truedev-agy-workflow", "hooks.json"))
+    if ".gemini" in low and "hooks.json" in low:  # the global one; a project may have its own
+        return True
+    return any(tok in low for tok in (STATE_DIR_NAME, PROJECT_CONFIG_FILE, "truedev-agy-workflow"))
 
 
 def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
@@ -958,9 +962,12 @@ def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "force_ask", "reason": reason} if reason else {"decision": "allow"}
 
     roots = _collect_candidate_roots(payload)
+    # The workspace may be a folder that holds the repositories. A call that names none of them
+    # could mean any, so a gate in one of them counts.
+    nested = [] if roots else [p.parent for d in _payload_dirs(payload) for p in d.glob(f"*/{STATE_DIR_NAME}")]
     all_wfs: list[tuple[Path, str, dict[str, Any]]] = []
     try:
-        for root in roots:
+        for root in [*roots, *nested]:
             for wf_name, fpath, state in active_workflows(root):
                 all_wfs.append((fpath.parent.parent, wf_name, state))
     except WorkflowError as exc:
@@ -1003,17 +1010,20 @@ def _evaluate_pre_tool(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     root, wf_name, state = gated[0]
-    where = f"[{wf_name}]" if root in roots else f"[{wf_name}, checkout {root}]"
+    where, advice = f"[{wf_name}]", _next_action(state)
+    if root not in roots:
+        where = f"[{wf_name}, checkout {root}]"
+        advice += f'. Give the runner --repo "{root}" before the command'
     if state["awaiting_compact"]:
         return {
             "decision": "deny",
-            "reason": f"TrueDev {where} compact checkpoint is open after PLAN. {_next_action(state)}",
+            "reason": f"TrueDev {where} compact checkpoint is open after PLAN. {advice}",
         }
     return {
         "decision": "deny",
         "reason": (
             f"TrueDev {where} gate '{state['step']}' is awaiting user approval. "
-            f"Do not modify files or delegate until the user decides. {_next_action(state)}"
+            f"Do not modify files or delegate until the user decides. {advice}"
         ),
     }
 
@@ -1066,8 +1076,8 @@ def cmd_hook_session_start() -> int:
     resp: dict[str, Any] = {}
     try:
         payload = _read_hook_payload()
-        conv_id = str(payload.get("conversationId", "")).strip()
-        last_input = str(payload.get("lastUserInput", "")).strip()
+        conv_id = str(payload.get("conversationId") or "").strip()
+        last_input = str(payload.get("lastUserInput") or "").strip()
         # A subagent has its own conversationId and the rootConversationId of the user's session.
         is_subagent = str(payload.get("rootConversationId") or conv_id).strip() != conv_id
         lines: list[str] = []
