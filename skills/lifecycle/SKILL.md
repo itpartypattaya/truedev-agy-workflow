@@ -31,7 +31,7 @@ Run runner commands one at a time, never in one batch with other tool calls: rea
 8. At every gate step (`SCOPE`, `COMPONENTS`, `VERIFY`, `REVIEW`, `CLOSE`):
    - Do the work of the step first. Then run `python "<RUNNER>" gate --step SCOPE` (with the current step).
    - Present the exact evidence (test output, `python "<RUNNER>" inspect git-status`, `python "<RUNNER>" inspect git-diff`).
-   - Stop and wait for explicit user approval naming the gate.
+   - End your turn and wait for explicit user approval naming the gate. The hook refuses any decision about the gate until the user has written after it was opened, even if they told you beforehand to approve it yourself.
    - Approved: `python "<RUNNER>" approve --step SCOPE --user-confirmed`. Antigravity asks the user to confirm the command.
    - The user wants changes: `python "<RUNNER>" reopen --step SCOPE --user-confirmed`, make them, then run `gate` again.
    - `approve` refuses if files changed after the gate was opened, or if that could not be checked. Tell the user the reason; add `--accept-changes` only if they accept it.
