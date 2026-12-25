@@ -2,7 +2,21 @@
 
 **English** | [Русский](README.ru.md)
 
-A native Antigravity plugin that keeps long engineering and product tasks from drifting. Inspired by [truedev-codex-workflow](https://github.com/itpartypattaya/truedev-codex-workflow), built natively for Antigravity's plugin loader, camelCase hook contracts, and tool set.
+An Antigravity plugin that keeps the agent from running ahead of you. It splits a specification into small slices and walks each one through fixed steps. At the key points the agent has to stop: until you approve, Antigravity refuses its edits and commands. Inspired by [truedev-codex-workflow](https://github.com/itpartypattaya/truedev-codex-workflow), built for Antigravity's plugins and hooks.
+
+## Quick start
+
+```powershell
+agy plugin install https://github.com/itpartypattaya/truedev-agy-workflow
+```
+
+Open a new Antigravity session in your Git repository, add `.truedev/` to its `.gitignore`, and ask in plain words:
+
+> Use the project-init skill for SPEC.md.
+
+> Use the lifecycle skill for docs/plan/slice-001-example.md.
+
+The agent works up to the first gate, shows what it has done and waits. Reply "I approve SCOPE" or say what to change. Antigravity then asks you to confirm the runner's `approve` command: that click is your signature.
 
 ## What you get
 
@@ -83,7 +97,7 @@ sequenceDiagram
 - **Work first, then the gate**: every step starts `in_progress`, when files can be changed. `gate --step X` says the work of a gate step is done, records the tree and locks changes. `approve` moves on; `reopen` sends the step back to work. Both need the user.
 - **Fail-closed `PreToolUse` (`exit 0` + `{"decision": "deny"}`)**: In Antigravity, non-zero hook exit codes fail open. On any gate, compact checkpoint, or hook error, `PreToolUse` exits `0` with `decision: "deny"`. `Stop` and `SessionStart` only remind: if they fail, they stay silent.
 - **Tool coverage**: Intercepts file edits (`edit_file`, `write_file`), shell commands (`run_command`), subagents/swarms (`invoke_subagent`, `define_subagent`, `send_message`, `post_message`, `swarm`, `run_workflow`), background tasks/schedules (`manage_task`, `schedule`), eager/lazy MCP (`call_mcp_tool`, `mcp_.*`), image generation, and browser actions.
-- **User decisions are asked for in the UI**: `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
+- **User decisions are asked for in the UI** (unless Antigravity is set to skip all questions, see below): `approve`, `reopen`, `skip-compact`, `abandon`, `recover`, any `--user-confirmed` or `--accept-changes`, and `skip` with a reason other than `non-ui` return `force_ask`. The hook reads the command with the runner's own parser and accepts only this installed script, called by its literal absolute path.
 - **State & plugin protection**: While a workflow is active, direct edits to `.truedev/`, `truedev.project.json`, `PLUGIN_ROOT`, or `~/.gemini/config/hooks.json` are blocked on **every** step, not only when a gate is open.
 - **Checked state file**: `.truedev/*.json` may come from somebody else's repository, so its fields are checked and none of its free text reaches a system message. A damaged file blocks changes; `abandon --user-confirmed` sets it aside.
 - **Multi-workspace & worktree aware**: The guard looks for `.truedev/` across `cwd`, `workspacePaths`, target `Path` arguments, and linked `git worktree` checkouts, so an open gate covers all of them. Commands, `Stop` and `SessionStart` work only with the checkout they run in.
@@ -95,7 +109,18 @@ sequenceDiagram
 
 This is a guard against an agent that drifts, not a sandbox. Between gates the agent has an ordinary shell and could reach the state in roundabout ways; at an open gate the hook sees only what Antigravity sends it. If the hook cannot start or takes longer than 15 seconds, Antigravity lets the tool run.
 
-The hook contract used here (hooks run in the plugin folder through `cmd /c` or `sh -c`; `cwd`, `workspacePaths`, `conversationId`, `toolCall.args.CommandLine`) follows the documentation shipped with Antigravity. The tests send such payloads to the hook; they do not run Antigravity itself. File tools are recognized by the names in the `hooks.json` matcher and the fields `Path`, `path` and `TargetFile`, the working directory of a call by `Cwd`; that documentation does not list them, so they are unverified.
+**Keep permission questions on.** With `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself.
+
+### What was tested live
+
+Version 0.2.0 was run inside Antigravity CLI 1.6.4 on Windows, with Gemini models:
+
+- a slice from start to archive, with the compact checkpoint released by a new session, and `project-init` through its first two gates;
+- at an open gate: writing and editing files, shell commands, a branch switch, a subagent and a direct edit of `.truedev/` were all refused, reading was allowed;
+- the confirmation of `approve`: "Deny" leaves the gate closed, and there is no "always allow" choice;
+- the `Stop` reminder on another branch, and hooks inside a subagent.
+
+Not tested live: the desktop app and the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
 
 ## Requirements
 
@@ -105,17 +130,20 @@ The hook contract used here (hooks run in the plugin folder through `cmd /c` or 
 - Tested on Windows. The hooks also try `python3`, so macOS and Linux should work, but nobody has tested them there yet
 - A plugin path made of letters, digits, spaces and `. _ - + ~`: the hook does not recognize the runner under a path with brackets, quotes or `&`
 
-## Install
+## Install and update
 
-Clone and link (or copy) into Antigravity's global plugins directory (`~/.gemini/config/plugins/`):
+```powershell
+agy plugin install https://github.com/itpartypattaya/truedev-agy-workflow
+```
+
+The same command updates the plugin: it replaces the installed copy. Start a new Antigravity session afterwards, so the hooks, skills and rules load. Check with `agy plugin list`; remove with `agy plugin uninstall truedev-agy-workflow`.
+
+To work on the plugin itself, clone it and link the folder instead:
 
 ```powershell
 git clone https://github.com/itpartypattaya/truedev-agy-workflow.git "$HOME\Documents\truedev-agy-workflow"
 New-Item -ItemType Junction -Path "$HOME\.gemini\config\plugins\truedev-agy-workflow" -Target "$HOME\Documents\truedev-agy-workflow"
-agy plugin validate "$HOME\.gemini\config\plugins\truedev-agy-workflow" --strict
 ```
-
-Start a new Antigravity session so the hooks, skills, and rules load.
 
 ## Runner commands
 
@@ -141,7 +169,7 @@ python "<RUNNER>" abandon --workflow lifecycle --user-confirmed
 
 ## Updating from 0.1.0
 
-Version 0.1.0 opened a gate on entering a step, before its document could be written. A workflow it left at such a gate stays locked, and `status` shows in `next_action` how to go on: if the work of the step is missing, `reopen --step X --user-confirmed`, do it, then `gate --step X`; if it is there, `approve` as usual.
+Version 0.1.0 opened a gate on entering a step, before its document could be written. A workflow it left at such a gate stays locked, and `status` shows in `next_action` how to go on: if the work of the step is missing, `reopen --step X --user-confirmed`, do it, then `gate --step X`; if it is there, `approve` as usual. All changes are in the [changelog](CHANGELOG.md).
 
 ## Tests
 

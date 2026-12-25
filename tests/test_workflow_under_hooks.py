@@ -400,7 +400,12 @@ class TestBranchesAndWorktrees(WorkflowCase):
         git(repo, "switch", "-c", "other")
         self.assertIn("main", self.refused(repo, "approve", "--step", "SCOPE", "--user-confirmed"))
         self.assertEqual(hook("stop", repo)["decision"], "continue")
+        # `approve` is refused here, so status must not advise it
+        advice = self.ok(repo, "status")["workflows"][0]["next_action"]
+        self.assertNotIn("approve", advice)
+        self.assertIn("recover --user-confirmed", advice)
         self.ok(repo, "recover", "--user-confirmed")
+        self.assertIn("approve --step SCOPE", self.ok(repo, "status")["workflows"][0]["next_action"])
         self.ok(repo, "approve", "--step", "SCOPE", "--user-confirmed")
         git(repo, "switch", "main")
         self.assertIn("other", self.refused(repo, "finish", "--step", "PLAN"))
