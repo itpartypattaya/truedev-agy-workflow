@@ -111,7 +111,7 @@ This is a guard against an agent that drifts, not a sandbox. Between gates the a
 
 The hook sees one call at a time. If the agent sends `gate` or `finish --step PLAN` in one batch with an edit, the edit may pass before the lock is set; the skills tell it to run runner commands one by one. The plugin cannot guard work on its own source: it protects its own folder.
 
-**Keep permission questions on.** In the Turbo mode of the desktop app, and with `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` in the CLI, Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself. In the desktop app choose "Ask for confirmation" in the menu under the message field and check it before you send: the choice was seen to fall back to the default from the settings.
+**Keep permission questions on.** In the Turbo mode of the desktop app, and with `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` in the CLI, Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself. In the desktop app the menu under the message field switches a conversation from Turbo to the mode that asks for confirmation.
 
 ### What was tested live
 
