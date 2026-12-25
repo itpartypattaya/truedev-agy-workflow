@@ -177,3 +177,7 @@ python "<RUNNER>" abandon --workflow lifecycle --user-confirmed
 python -m unittest discover -s tests -v
 agy plugin validate . --strict
 ```
+
+## Лицензия
+
+[MIT](LICENSE).

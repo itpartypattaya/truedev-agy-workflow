@@ -177,3 +177,7 @@ Version 0.1.0 opened a gate on entering a step, before its document could be wri
 python -m unittest discover -s tests -v
 agy plugin validate . --strict
 ```
+
+## License
+
+[MIT](LICENSE).
