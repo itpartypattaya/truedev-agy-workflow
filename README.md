@@ -111,7 +111,7 @@ This is a guard against an agent that drifts, not a sandbox. Between gates the a
 
 The hook sees one call at a time. If the agent sends `gate` or `finish --step PLAN` in one batch with an edit, the edit may pass before the lock is set; the skills tell it to run runner commands one by one. The plugin cannot guard work on its own source: it protects its own folder.
 
-**Keep permission questions on.** With `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself.
+**Keep permission questions on.** In the Turbo mode of the desktop app, and with `--dangerously-skip-permissions` or `"toolPermission": "always-proceed"` in the CLI, Antigravity runs `approve --user-confirmed` without asking you, although the hook demands a question. An open gate still blocks edits and commands in these modes, but only the instructions in the skills keep the agent from approving it by itself. In the desktop app choose "Ask for confirmation" in the menu under the message field and check it before you send: the choice was seen to fall back to the default from the settings.
 
 ### What was tested live
 
@@ -123,7 +123,13 @@ Versions 0.2.0 and 0.2.1 were run inside Antigravity CLI 1.6.4 on Windows, with 
 - the `Stop` reminder on another branch, and hooks inside a subagent;
 - a gate seen from the parent folder, and `recover` followed by `approve` with changed files (refused).
 
-Not tested live: the desktop app and the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
+In the desktop app 2.43.1 on Windows, version 0.2.1:
+
+- at an open gate, writing and editing a file, a command and a subagent were refused, reading was allowed;
+- when questions are on, `approve` shows the plugin's explanation and only a one-time "yes"; unanswered, it waited, and a refusal left the gate closed;
+- in Turbo mode `approve` ran without a question.
+
+Not tested live: the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
 
 ## Requirements
 
