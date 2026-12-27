@@ -63,9 +63,42 @@ READ_ONLY_TOOLS = {
 # made by a hook get a shorter limit: see main().
 GIT_TIMEOUT_SECONDS = 15
 
+# A shorter list fits a refusal; `status --all-changes` prints every path.
+CHANGED_FILES_LIMIT = 20
+
+# hooks.json lies in this plugin, but only Antigravity knows whether it runs, so `status` says no more.
+ENFORCEMENT = (
+    "the runner checks steps, branch and changed files; edits and commands are refused by the hooks of "
+    "this plugin, and the runner cannot see whether Antigravity loaded them"
+)
+
+# Longest text the runner writes into the snapshot of a gate, and so the longest it accepts there.
+SNAPSHOT_TEXT_LIMIT = 500
+
 STATUSES = {"in_progress", "awaiting_approval"}
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# Files that usually hold secrets; `inspect` names them and does not print them. The names are
+# those of TrueDev for Codex and a few more; is_secret_path() lowers the case before it compares.
+SECRET_NAME_RE = re.compile(
+    r"\.env|\.env\..*|.*\.env|\.envrc|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|kubeconfig|terraform\.tfstate\.backup"
+    r"|credentials(?:\.(?:json|ya?ml|toml|ini))?|application_default_credentials\.json"
+    r"|(?:client_secret|service[-_]?account).*\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub).*"
+    r"|.*\.(?:key|pem|p12|pfx|jks|keystore|tfstate|tfvars)",
+    re.DOTALL,
+)
+ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
+# `secrets.yaml`, and anything in a folder `secrets`, unless it is a program, a text or a sample.
+SECRET_DATA_RE = re.compile(r"secrets?(?:\..*)?\.(?:cfg|conf|env|ini|json|properties|toml|txt|ya?ml)", re.DOTALL)
+NOT_SECRET_RE = re.compile(
+    r".*\.(?:adoc|bash|c|cc|cjs|clj|cpp|cs|css|erl|exs?|go|gradle|h|hpp|html|java|js|json5|jsx|kts?|lock|lua|mdx?|mjs"
+    r"|php|pl|ps1|psm1|pyi?|r|rb|rs|rst|scala|scss|sh|sql|svelte|swift|tf|tsx?|vue|zsh)"
+    r"|[^.]*\.(?:.*\.)?(?:dist|example|fixtures?|mock|sample|schema|spec|template|tests?)\..*",
+    re.DOTALL,
+)
+# How much of a changed file may come from a changed secret file before it is hidden as its copy.
+SECRET_COPY_SIMILARITY = "20%"
+
 # The only form of a slice path that is repeated in a message to the model.
 SLICE_IN_CONTEXT_RE = re.compile(r"(?:[A-Za-z0-9._-]+/){0,6}slice-[A-Za-z0-9._-]{1,80}\.md")
 
@@ -147,6 +180,8 @@ def _run_git(
         "diff.external=",
         "-c",
         "core.quotePath=false",
+        "-c",
+        "diff.relative=false",
         *config,
         *args,
     ]
@@ -311,6 +346,8 @@ def validate_state(state: dict[str, Any], workflow: str) -> None:
         snapshot = state.get("integrity")
         if not isinstance(snapshot, dict) or not all(isinstance(v, str) for v in snapshot.values()):
             raise WorkflowError("an open gate must have an 'integrity' snapshot")
+        if any(len(v) > SNAPSHOT_TEXT_LIMIT for v in snapshot.values()):
+            raise WorkflowError("the 'integrity' snapshot has too long a text")
         if "error" not in snapshot and not OBJECT_ID_RE.fullmatch(snapshot.get("tree_sha", "")):
             raise WorkflowError("the 'integrity' snapshot has no tree")
 
@@ -369,6 +406,51 @@ def _on_recorded_branch(repo_root: Path, state: dict[str, Any]) -> bool:
     return state["branch"] == "UNBORN" or state["branch"] == get_current_branch(repo_root)
 
 
+def _rebasing_branch(repo_root: Path) -> str | None:
+    """The branch an unfinished rebase will return to ("detached HEAD" if none); until then HEAD is detached."""
+    if get_current_branch(repo_root) != "HEAD":
+        return None
+    git_dir = Path(_run_git(repo_root, ["rev-parse", "--absolute-git-dir"]).stdout.strip())
+    for backend in ("rebase-merge", "rebase-apply"):
+        try:
+            ref = (git_dir / backend / "head-name").read_text(encoding="utf-8", errors="replace").strip()
+        except FileNotFoundError:
+            continue
+        return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+    return None
+
+
+def _branch_to_bind(repo_root: Path) -> str:
+    """The current branch, for a workflow to be bound to; during a rebase there is none."""
+    rebasing = _rebasing_branch(repo_root)
+    if rebasing is not None:
+        raise WorkflowError(
+            f"a rebase of '{_one_line(rebasing)}' is not finished, so there is no branch to bind the workflow to. "
+            "End it first: git rebase --continue, or git rebase --abort to undo it"
+        )
+    return get_current_branch(repo_root)
+
+
+def _branch_advice(repo_root: Path, state: dict[str, Any]) -> str:
+    """How to get back to the branch of the workflow when HEAD is not on it."""
+    switch_back = f"Switch back to branch '{state['branch']}', or ask the user and run: recover --user-confirmed"
+    rebasing = _rebasing_branch(repo_root)
+    if rebasing is None:
+        return switch_back
+    if state["status"] == "awaiting_approval" or state["awaiting_compact"]:
+        end_it = (
+            "The hooks refuse Git commands while the workflow waits for the user, so ask the user to "
+            "end it in their own terminal: git rebase --continue, or git rebase --abort to undo it"
+        )
+    else:
+        end_it = (
+            "Resolve what stopped it and run git rebase --continue; or, if the user agrees, "
+            "undo it with git rebase --abort"
+        )
+    then = "" if rebasing == state["branch"] else f". After that: {switch_back}"
+    return f"A rebase of '{_one_line(rebasing)}' is not finished. {end_it}{then}"
+
+
 def get_head_sha(repo_root: Path) -> str:
     if not (repo_root / ".git").exists():
         return "NO_GIT"
@@ -388,10 +470,16 @@ def require_state_ignored(repo_root: Path) -> None:
         )
 
 
+def _one_line(path: str) -> str:
+    """A path as one printable line: Git allows line breaks and terminal codes in a name."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in path)
+
+
 def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
     """Hash HEAD and every non-ignored file through a temporary copy of the index.
 
-    Returns head_sha + tree_sha. When Git cannot do it, returns "error" instead of
+    Returns head_sha + tree_sha, and in "submodules" the names of those with changes that the
+    tree does not hold: of a submodule it records only the commit. When Git cannot do it, returns "error" instead of
     tree_sha: the caller must treat that as "not checked", never as "unchanged".
     """
     if not (repo_root / ".git").exists():
@@ -428,8 +516,18 @@ def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
                     errors="surrogateescape",
                 )
         _run_git(repo_root, ["add", "-A", "--", "."], env_extra=env, config=config)
+        # The index is fresh now, so what still differs in a submodule is not in it.
+        differs = _run_git(
+            repo_root,
+            ["diff-files", "--ignore-submodules=none", "--raw", "-z"],
+            env_extra=env,
+            errors="surrogateescape",
+            config=("-c", "status.showUntrackedFiles=normal"),
+        ).stdout.split("\0")
+        dirty = [_one_line(path) for meta, path in zip(differs[::2], differs[1::2]) if meta.startswith(":160000")]
         tree_proc = _run_git(repo_root, ["write-tree"], env_extra=env)
-        return {"head_sha": head_sha, "tree_sha": tree_proc.stdout.strip()}
+        result = {"head_sha": head_sha, "tree_sha": tree_proc.stdout.strip()}
+        return {**result, "submodules": ", ".join(dirty)[:SNAPSHOT_TEXT_LIMIT]} if dirty else result
     except (WorkflowError, OSError) as exc:
         reason = str(exc)
         if "does not have a commit checked out" in reason:
@@ -437,21 +535,49 @@ def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
                 "a nested Git repository without commits is in the way; commit inside it, "
                 f"remove it or add it to .gitignore ({reason})"
             )
-        return {"head_sha": head_sha, "error": CONTROL_CHARS_RE.sub(" ", reason)[:500]}
+        return {"head_sha": head_sha, "error": CONTROL_CHARS_RE.sub(" ", reason)[:SNAPSHOT_TEXT_LIMIT]}
     finally:
         tmp_index.unlink(missing_ok=True)
 
 
-def check_integrity(repo_root: Path, snapshot: dict[str, str]) -> tuple[str, str]:
-    """Compare the tree with a gate snapshot: ("intact" | "changed" | "unchecked", reason)."""
+def _changed_files(repo_root: Path, old_tree: str, new_tree: str) -> list[str]:
+    """List "M path" lines (M, A, D or T); empty if Git cannot tell."""
+    args = ["diff-tree", "-r", "-z", "--no-renames", "--name-status", "--ignore-submodules=none", old_tree, new_tree]
+    try:
+        fields = _run_git(repo_root, args, errors="surrogateescape").stdout.split("\0")
+    except WorkflowError:  # `git gc` may have pruned the tree of an old gate
+        return []
+    return [f"{status} {_one_line(path)}" for status, path in zip(fields[::2], fields[1::2])]
+
+
+def check_integrity(repo_root: Path, snapshot: dict[str, str]) -> tuple[str, str, list[str]]:
+    """Compare the tree with a gate snapshot: ("intact" | "changed" | "unchecked", reason, changed files)."""
     if "error" in snapshot:
-        return "unchecked", f"no snapshot was taken when the gate opened: {snapshot['error']}"
+        return "unchecked", f"no snapshot was taken when the gate opened: {_one_line(snapshot['error'])}", []
     now = compute_tree_fingerprint(repo_root)
     if "error" in now:
-        return "unchecked", now["error"]
-    if now != snapshot:
-        return "changed", "the working tree or HEAD changed since the gate opened"
-    return "intact", ""
+        return "unchecked", now["error"], []
+    # Changes made before the gate count too: undone since, they leave other files than the user saw.
+    opened, current = _one_line(snapshot.get("submodules", "")), now.get("submodules", "")
+    beside = ""
+    if opened or current:
+        when = "" if current else " when the gate opened"
+        beside = (
+            f"the files in a submodule were not checked: {current or opened} {'has' if current else 'had'} "
+            f"changes{when} that this repository does not record"
+        )
+    head = "HEAD moved" if now["head_sha"] != snapshot.get("head_sha") else ""
+    if now["tree_sha"] == snapshot["tree_sha"]:
+        if not head:
+            return ("unchecked", beside, []) if beside else ("intact", "", [])
+        reason = f"{head} since the gate opened, but the files are the same"
+        return "changed", f"{reason}; {beside}" if beside else reason, []
+    files = _changed_files(repo_root, snapshot["tree_sha"], now["tree_sha"])
+    what = f"{len(files)} file{'s' if len(files) != 1 else ''} changed" if files else "files changed"
+    reason = f"{head + ' and ' if head else ''}{what} since the gate opened"
+    if not files:
+        reason += ", but Git could not list them"
+    return "changed", f"{reason}; {beside}" if beside else reason, files
 
 
 def _steps_and_gates(workflow: str) -> tuple[tuple[str, ...], set[str]]:
@@ -517,6 +643,15 @@ def cmd_init(
         raise WorkflowError("lifecycle workflow requires --slice <path>")
     if slice_path.startswith("/") or ":" in slice_path or ".." in slice_path.split("/"):
         raise WorkflowError("--slice must be a path inside the repository, relative to its root")
+    if slice_path:
+        try:
+            slice_file = (repo_root / slice_path).resolve()
+        except (OSError, RuntimeError) as exc:  # a loop of links
+            raise WorkflowError(f"cannot read the slice {slice_path}: {exc}") from exc
+        if repo_root.resolve() not in (slice_file, *slice_file.parents):
+            raise WorkflowError("--slice must be a file inside the repository; this path leads out of it through a link")
+        if not slice_file.is_file():
+            raise WorkflowError(f"there is no slice file {slice_path}. Check the path, or write the slice first")
     with workflow_lock(repo_root):
         sdir = _ensure_safe_state_dir(repo_root)
         target = sdir / WORKFLOW_FILES[workflow]
@@ -527,7 +662,7 @@ def cmd_init(
             "workflow": workflow,
             "step": first_step,
             "status": "in_progress",
-            "branch": get_current_branch(repo_root),
+            "branch": _branch_to_bind(repo_root),
             "head_sha": get_head_sha(repo_root),
             "slice": slice_path,
             "awaiting_compact": False,
@@ -546,8 +681,9 @@ def _next_action(state: dict[str, Any]) -> str:
     if state["awaiting_compact"]:
         if state["plan_conversation_id"]:
             return (
-                "Ask the user to open a new session (the checkpoint is released on their first message), "
-                "or to run /compact; then, with their consent: skip-compact --user-confirmed"
+                "Ask the user to open a new session, where the SessionStart hook releases the checkpoint on their "
+                "first message, or to run /compact. If it is still open in the new session, the hook did not run. "
+                "Then, or after /compact, with their consent: skip-compact --user-confirmed"
             )
         return (
             "ANTIGRAVITY_CONVERSATION_ID was not set, so a new session will NOT release the compact "
@@ -571,15 +707,18 @@ def _next_action(state: dict[str, Any]) -> str:
     return f"Do the work of {step}, then: finish --step {step}"
 
 
-def cmd_status(repo_root: Path) -> dict[str, Any]:
+def cmd_status(repo_root: Path, all_changes: bool = False) -> dict[str, Any]:
     wfs = own_workflows(repo_root)
     if not wfs:
-        return {"active": False, "enforcement": "antigravity-hooks", "repo_root": str(repo_root)}
+        return {"active": False, "enforcement": ENFORCEMENT, "repo_root": str(repo_root)}
     items = []
     for wf_name, fpath, state in wfs:
-        integrity, detail = "no open gate", ""
+        integrity, detail, files = "no open gate", "", []
         if state["status"] == "awaiting_approval":
-            integrity, detail = check_integrity(repo_root, state["integrity"])
+            integrity, detail, files = check_integrity(repo_root, state["integrity"])
+        if len(files) > CHANGED_FILES_LIMIT and not all_changes:
+            files = files[:CHANGED_FILES_LIMIT]
+            detail += f"; the first {CHANGED_FILES_LIMIT} are listed, see all with status --all-changes"
         branch_ok = _on_recorded_branch(repo_root, state)
         items.append(
             {
@@ -595,17 +734,56 @@ def cmd_status(repo_root: Path) -> dict[str, Any]:
                 "integrity_detail": detail,
                 # null means "not checked", which is not the same as true
                 "integrity_ok": {"intact": True, "changed": False}.get(integrity),
+                **({"changed_files": files} if files else {}),
                 "next_action": _next_action(state)
                 if branch_ok
-                else f"Switch back to branch '{state['branch']}', or ask the user and run: recover --user-confirmed",
+                else _branch_advice(repo_root, state),
             }
         )
     return {
         "active": True,
-        "enforcement": "antigravity-hooks",
+        "enforcement": ENFORCEMENT,
         "runner": runner_command(),
         "workflows": items,
     }
+
+
+def is_secret_path(path: str) -> bool:
+    """Whether the name says that the file holds secrets."""
+    # Windows opens the same file whatever the case, with dots or spaces at the end, and by `name::$DATA`;
+    # elsewhere a colon is a part of the name.
+    if ":" in path and is_secret_path(re.sub(r":[^/\\]*", "", path)):
+        return True
+    parts = [part.rstrip(" .") for part in path.lower().replace("\\", "/").split("/")]
+    name = parts[-1]
+    if name in ENV_TEMPLATES:
+        return False
+    if SECRET_NAME_RE.fullmatch(name) or parts[-2:] == [".docker", "config.json"]:
+        return True
+    return not NOT_SECRET_RE.fullmatch(name) and ("secrets" in parts[:-1] or bool(SECRET_DATA_RE.fullmatch(name)))
+
+
+def _hidden_in_diff(repo_root: Path, base: str) -> dict[str, str]:
+    """Changed files that a diff must not print, with the status letter of each.
+
+    A changed secret file that got an ordinary name is found by its content, and so is the reverse.
+    Not found are a copy of a secret file that did not change itself, and one moved over a file so
+    small that Git does not look for a rewrite there (400 bytes).
+    """
+    def names(*options: str) -> list[str]:
+        args = ["diff", "--no-ext-diff", "--name-status", "-z", *options, base]
+        return _run_git(repo_root, args, errors="surrogateescape").stdout.split("\0")[:-1]
+
+    fields = names("--no-renames")
+    changed = dict(zip(fields[1::2], fields[::2]))
+    hidden = {path for path in changed if is_secret_path(path)}
+    if hidden:
+        left = iter(names("-B", f"-C{SECRET_COPY_SIMILARITY}", "-l0"))
+        for status in left:
+            paths = [next(left) for _ in range(2 if status[0] in "RC" else 1)]
+            if any(is_secret_path(path) for path in paths):
+                hidden.update(paths)
+    return {path: status for path, status in changed.items() if path in hidden}
 
 
 def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[str, Any]:
@@ -614,8 +792,20 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
         return {"stdout": proc.stdout}
     if sub == "git-diff":
         base = "--cached" if get_head_sha(repo_root) == "UNBORN" else "HEAD"
-        proc = _run_git(repo_root, ["diff", "--no-ext-diff", base])
-        return {"stdout": proc.stdout}
+        hidden = _hidden_in_diff(repo_root, base)
+        listed = [f"{status} {_one_line(path)}" for path, status in hidden.items()]
+        # Git names the files from the top of the repository, which may lie above repo_root.
+        leave_out = ["--", ":(top)", *(f":(top,exclude,literal){path}" for path in hidden)] if hidden else []
+        not_utf8 = any("\udc80" <= c <= "\udcff" for path in hidden for c in path)
+        if os.name == "nt" and (not_utf8 or sum(map(len, leave_out)) > 20_000):
+            raise WorkflowError(
+                f"the diff is not shown: it has {len(hidden)} files with secrets, and Git on Windows cannot leave them "
+                f"out ({'a name is not UTF-8' if not_utf8 else 'too many names'}): {', '.join(listed[:CHANGED_FILES_LIMIT])}"
+                ". Use inspect git-status, and inspect file for the other files"
+            )
+        # diff.submodule=diff would print the files of a submodule, with its secrets.
+        proc = _run_git(repo_root, ["diff", "--no-ext-diff", "--submodule=short", base, *leave_out])
+        return {"stdout": proc.stdout, **({"hidden_files": listed} if listed else {})}
     if sub == "file":
         if not target:
             raise WorkflowError("inspect file requires a path")
@@ -625,6 +815,11 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
             raise WorkflowError("inspect file path escapes repository root")
         if not resolved.is_file():
             raise WorkflowError(f"file not found: {target}")
+        relative = resolved.relative_to(root_resolved).as_posix()
+        # The name that was asked for counts too: a link may lead from `secrets/` to an ordinary folder.
+        asked = Path(target).name if Path(target).is_absolute() else os.path.normpath(target)
+        if is_secret_path(relative) or is_secret_path(asked):
+            raise WorkflowError(f"{_one_line(relative)} looks like a file with secrets, so it is not shown")
         return {"path": str(resolved), "content": resolved.read_text(encoding="utf-8", errors="replace")}
     raise WorkflowError(f"unknown inspect subcommand: {sub}")
 
@@ -656,7 +851,7 @@ def _load_step(repo_root: Path, workflow: str | None, step: str) -> tuple[Path, 
     if not _on_recorded_branch(repo_root, state):
         raise WorkflowError(
             f"this workflow was started on branch '{state['branch']}', the current one is "
-            f"'{get_current_branch(repo_root)}'. Switch back, or ask the user and run recover --user-confirmed"
+            f"'{get_current_branch(repo_root)}'. {_branch_advice(repo_root, state)}"
         )
     return fpath, state
 
@@ -728,11 +923,15 @@ def cmd_approve(
         fpath, state = _load_step(repo_root, workflow, step)
         if state["status"] != "awaiting_approval":
             raise WorkflowError(f"step {step} is not awaiting approval. {_next_action(state)}")
-        verdict, reason = check_integrity(repo_root, state["integrity"])
+        verdict, reason, files = check_integrity(repo_root, state["integrity"])
         if verdict != "intact" and not accept_changes:
+            shown = files[:CHANGED_FILES_LIMIT]
+            if len(files) > len(shown):
+                shown.append(f"... and {len(files) - len(shown)} more, see all with status --all-changes")
             raise WorkflowError(
-                f"integrity {verdict}: {reason}. Tell the user; only if they accept it, "
-                "approve again with --user-confirmed --accept-changes"
+                f"integrity {verdict}: {reason}. Tell the user{' which files' if files else ''}; only if they "
+                "accept it, approve again with --user-confirmed --accept-changes"
+                + "".join(f"\n  {line}" for line in shown)
             )
         state["history"].append({"at": _utc_now(), "event": "approve", "step": step, "integrity": verdict})
         if step == _steps_and_gates(state["workflow"])[0][-1]:
@@ -805,7 +1004,7 @@ def cmd_recover(repo_root: Path, user_confirmed: bool, workflow: str | None = No
         raise WorkflowError("recover requires --user-confirmed")
     with workflow_lock(repo_root):
         fpath, state = _get_single_workflow(repo_root, workflow)
-        state["branch"] = get_current_branch(repo_root)
+        state["branch"] = _branch_to_bind(repo_root)
         state["head_sha"] = get_head_sha(repo_root)
         # The snapshot of an open gate stays: files that differ need --accept-changes in approve.
         state["history"].append({"at": _utc_now(), "event": "recover"})
@@ -1128,7 +1327,8 @@ def cmd_hook_stop() -> int:
                 resp = {"decision": "continue", "reason": INVALID_STATE_MESSAGE}
                 break
             for wf_name, _fpath, state in workflows:
-                if not _on_recorded_branch(root, state):
+                # In a rebase of its own branch the agent may well stop to ask which side to keep.
+                if not _on_recorded_branch(root, state) and _rebasing_branch(root) != state["branch"]:
                     resp = {
                         "decision": "continue",
                         "reason": (
@@ -1207,7 +1407,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     sub.add_parser("detect")
-    sub.add_parser("status")
+    p_stat = sub.add_parser("status")
+    p_stat.add_argument("--all-changes", action="store_true")
 
     p_init = sub.add_parser("init")
     p_init.add_argument("--workflow", required=True, choices=tuple(WORKFLOW_FILES))
@@ -1261,6 +1462,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio()
+    # Windows looks for a program in the current directory first, and that is the user's project:
+    # without this a git.exe lying there would run instead of the installed Git.
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"
     args = _build_parser().parse_args(argv)
     if args.command == "hook":
         global GIT_TIMEOUT_SECONDS
@@ -1279,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "detect":
             out = cmd_detect(repo_root)
         elif args.command == "status":
-            out = cmd_status(repo_root)
+            out = cmd_status(repo_root, args.all_changes)
         elif args.command == "init":
             out = cmd_init(repo_root, args.workflow, args.slice or None)
         elif args.command == "inspect":
