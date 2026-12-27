@@ -72,16 +72,19 @@ ENFORCEMENT = (
     "this plugin, and the runner cannot see whether Antigravity loaded them"
 )
 
+# Longest text the runner writes into the snapshot of a gate, and so the longest it accepts there.
+SNAPSHOT_TEXT_LIMIT = 500
+
 STATUSES = {"in_progress", "awaiting_approval"}
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 OBJECT_ID_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 # Files that usually hold secrets; `inspect` names them and does not print them. The names are
-# those of TrueDev for Codex; is_secret_path() lowers the case before it compares.
+# those of TrueDev for Codex and a few more; is_secret_path() lowers the case before it compares.
 SECRET_NAME_RE = re.compile(
-    r"\.env|\.env\..*|.*\.env|\.npmrc|\.pypirc|auth\.json|kubeconfig|terraform\.tfstate\.backup"
+    r"\.env|\.env\..*|.*\.env|\.envrc|\.npmrc|\.pypirc|\.netrc|\.git-credentials|auth\.json|kubeconfig|terraform\.tfstate\.backup"
     r"|credentials(?:\.(?:json|ya?ml|toml|ini))?|application_default_credentials\.json"
-    r"|(?:client_secret|serviceaccount).*\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub).*"
-    r"|.*\.(?:key|pem|p12|pfx|jks|keystore|tfstate)",
+    r"|(?:client_secret|service[-_]?account).*\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?!\.pub).*"
+    r"|.*\.(?:key|pem|p12|pfx|jks|keystore|tfstate|tfvars)",
     re.DOTALL,
 )
 ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
@@ -341,6 +344,8 @@ def validate_state(state: dict[str, Any], workflow: str) -> None:
         snapshot = state.get("integrity")
         if not isinstance(snapshot, dict) or not all(isinstance(v, str) for v in snapshot.values()):
             raise WorkflowError("an open gate must have an 'integrity' snapshot")
+        if any(len(v) > SNAPSHOT_TEXT_LIMIT for v in snapshot.values()):
+            raise WorkflowError("the 'integrity' snapshot has too long a text")
         if "error" not in snapshot and not OBJECT_ID_RE.fullmatch(snapshot.get("tree_sha", "")):
             raise WorkflowError("the 'integrity' snapshot has no tree")
 
@@ -400,7 +405,7 @@ def _on_recorded_branch(repo_root: Path, state: dict[str, Any]) -> bool:
 
 
 def _rebasing_branch(repo_root: Path) -> str | None:
-    """The branch an unfinished rebase will return to; until then HEAD is detached."""
+    """The branch an unfinished rebase will return to ("detached HEAD" if none); until then HEAD is detached."""
     if get_current_branch(repo_root) != "HEAD":
         return None
     git_dir = Path(_run_git(repo_root, ["rev-parse", "--absolute-git-dir"]).stdout.strip())
@@ -409,9 +414,19 @@ def _rebasing_branch(repo_root: Path) -> str | None:
             ref = (git_dir / backend / "head-name").read_text(encoding="utf-8", errors="replace").strip()
         except FileNotFoundError:
             continue
-        if ref.startswith("refs/heads/"):
-            return ref[len("refs/heads/"):]
+        return ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
     return None
+
+
+def _branch_to_bind(repo_root: Path) -> str:
+    """The current branch, for a workflow to be bound to; during a rebase there is none."""
+    rebasing = _rebasing_branch(repo_root)
+    if rebasing is not None:
+        raise WorkflowError(
+            f"a rebase of '{_one_line(rebasing)}' is not finished, so there is no branch to bind the workflow to. "
+            "End it first: git rebase --continue, or git rebase --abort to undo it"
+        )
+    return get_current_branch(repo_root)
 
 
 def _branch_advice(repo_root: Path, state: dict[str, Any]) -> str:
@@ -425,7 +440,7 @@ def _branch_advice(repo_root: Path, state: dict[str, Any]) -> str:
             "end it in their own terminal: git rebase --continue, or git rebase --abort to undo it"
         )
     return (
-        f"{stopped} Resolve the conflict and run git rebase --continue; or, if the user agrees, "
+        f"{stopped} Resolve what stopped it and run git rebase --continue; or, if the user agrees, "
         "undo it with git rebase --abort"
     )
 
@@ -506,7 +521,7 @@ def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
         dirty = [_one_line(path) for meta, path in zip(differs[::2], differs[1::2]) if meta.startswith(":160000")]
         tree_proc = _run_git(repo_root, ["write-tree"], env_extra=env)
         result = {"head_sha": head_sha, "tree_sha": tree_proc.stdout.strip()}
-        return {**result, "submodules": ", ".join(dirty)} if dirty else result
+        return {**result, "submodules": ", ".join(dirty)[:SNAPSHOT_TEXT_LIMIT]} if dirty else result
     except (WorkflowError, OSError) as exc:
         reason = str(exc)
         if "does not have a commit checked out" in reason:
@@ -514,7 +529,7 @@ def compute_tree_fingerprint(repo_root: Path) -> dict[str, str]:
                 "a nested Git repository without commits is in the way; commit inside it, "
                 f"remove it or add it to .gitignore ({reason})"
             )
-        return {"head_sha": head_sha, "error": CONTROL_CHARS_RE.sub(" ", reason)[:500]}
+        return {"head_sha": head_sha, "error": CONTROL_CHARS_RE.sub(" ", reason)[:SNAPSHOT_TEXT_LIMIT]}
     finally:
         tmp_index.unlink(missing_ok=True)
 
@@ -627,7 +642,7 @@ def cmd_init(
             slice_file = (repo_root / slice_path).resolve()
         except (OSError, RuntimeError) as exc:  # a loop of links
             raise WorkflowError(f"cannot read the slice {slice_path}: {exc}") from exc
-        if repo_root.resolve() not in slice_file.parents:
+        if repo_root.resolve() not in (slice_file, *slice_file.parents):
             raise WorkflowError("--slice must be a file inside the repository; this path leads out of it through a link")
         if not slice_file.is_file():
             raise WorkflowError(f"there is no slice file {slice_path}. Check the path, or write the slice first")
@@ -641,7 +656,7 @@ def cmd_init(
             "workflow": workflow,
             "step": first_step,
             "status": "in_progress",
-            "branch": get_current_branch(repo_root),
+            "branch": _branch_to_bind(repo_root),
             "head_sha": get_head_sha(repo_root),
             "slice": slice_path,
             "awaiting_compact": False,
@@ -742,7 +757,8 @@ def is_secret_path(path: str) -> bool:
 def _hidden_in_diff(repo_root: Path, base: str) -> dict[str, str]:
     """Changed files that a diff must not print, with the status letter of each.
 
-    A secret file that got an ordinary name is found by its content, and so is the reverse.
+    A changed secret file that got an ordinary name is found by its content, and so is the reverse.
+    A copy of a secret file that did not change itself is not found.
     """
     def names(*options: str) -> list[str]:
         args = ["diff", "--no-ext-diff", "--name-status", "-z", *options, base]
@@ -768,12 +784,15 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
         base = "--cached" if get_head_sha(repo_root) == "UNBORN" else "HEAD"
         hidden = _hidden_in_diff(repo_root, base)
         listed = [f"{status} {_one_line(path)}" for path, status in hidden.items()]
-        if os.name == "nt" and any("\udc80" <= c <= "\udcff" for path in hidden for c in path):
+        # Git names the files from the top of the repository, which may lie above repo_root.
+        leave_out = ["--", ":(top)", *(f":(top,exclude,literal){path}" for path in hidden)] if hidden else []
+        not_utf8 = any("\udc80" <= c <= "\udcff" for path in hidden for c in path)
+        if os.name == "nt" and (not_utf8 or sum(map(len, leave_out)) > 20_000):
             raise WorkflowError(
-                "the diff is not shown: a file with secrets has a name that is not UTF-8, and Git on Windows cannot "
-                f"leave it out ({', '.join(listed)}). Use inspect git-status, and inspect file for the other files"
+                f"the diff is not shown: it has {len(hidden)} files with secrets, and Git on Windows cannot leave them "
+                f"out ({'a name is not UTF-8' if not_utf8 else 'too many names'}): {', '.join(listed[:CHANGED_FILES_LIMIT])}"
+                ". Use inspect git-status, and inspect file for the other files"
             )
-        leave_out = ["--", ".", *(f":(exclude,literal){path}" for path in hidden)] if hidden else []
         # diff.submodule=diff would print the files of a submodule, with its secrets.
         proc = _run_git(repo_root, ["diff", "--no-ext-diff", "--submodule=short", base, *leave_out])
         return {"stdout": proc.stdout, **({"hidden_files": listed} if listed else {})}
@@ -973,13 +992,7 @@ def cmd_recover(repo_root: Path, user_confirmed: bool, workflow: str | None = No
         raise WorkflowError("recover requires --user-confirmed")
     with workflow_lock(repo_root):
         fpath, state = _get_single_workflow(repo_root, workflow)
-        rebasing = _rebasing_branch(repo_root)
-        if rebasing is not None:
-            raise WorkflowError(
-                f"a rebase of branch '{rebasing}' is not finished, so there is no branch to bind the workflow to. "
-                "End it first: git rebase --continue, or git rebase --abort to undo it"
-            )
-        state["branch"] = get_current_branch(repo_root)
+        state["branch"] = _branch_to_bind(repo_root)
         state["head_sha"] = get_head_sha(repo_root)
         # The snapshot of an open gate stays: files that differ need --accept-changes in approve.
         state["history"].append({"at": _utc_now(), "event": "recover"})

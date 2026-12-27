@@ -20,7 +20,7 @@ Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up 
 
 - Changed files in a submodule no longer pass as intact. The check cannot compare them, so it now says "not checked" with the name of the submodule, and `approve` needs `--accept-changes`. The same goes for a new commit in a submodule with `ignore = all`.
 - A rebase that stopped on a conflict is no longer reported as another branch. `status` advises `git rebase --continue` or `--abort`, and `Stop` stays silent. Steps still cannot move on until the rebase ends.
-- `recover` is refused during a rebase. It used to bind the workflow to a branch named `HEAD`.
+- `recover` and `init` are refused during a rebase. They used to bind the workflow to a branch named `HEAD`.
 
 ## 0.3.0 — 2026-12-26
 
