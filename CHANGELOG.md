@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up beside them. Each was reproduced here first and has a test that fails without the fix. Not yet tested in a live Antigravity.
+Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up beside them. Each was reproduced here first and has a test that fails without the fix. Tested live in Antigravity CLI 1.6.4 on Windows; not in the desktop app.
 
 ### Security
 
