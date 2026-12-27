@@ -180,6 +180,8 @@ def _run_git(
         "diff.external=",
         "-c",
         "core.quotePath=false",
+        "-c",
+        "diff.relative=false",
         *config,
         *args,
     ]
@@ -431,18 +433,22 @@ def _branch_to_bind(repo_root: Path) -> str:
 
 def _branch_advice(repo_root: Path, state: dict[str, Any]) -> str:
     """How to get back to the branch of the workflow when HEAD is not on it."""
-    if _rebasing_branch(repo_root) != state["branch"]:
-        return f"Switch back to branch '{state['branch']}', or ask the user and run: recover --user-confirmed"
-    stopped = f"A rebase of branch '{state['branch']}' is not finished."
+    switch_back = f"Switch back to branch '{state['branch']}', or ask the user and run: recover --user-confirmed"
+    rebasing = _rebasing_branch(repo_root)
+    if rebasing is None:
+        return switch_back
     if state["status"] == "awaiting_approval" or state["awaiting_compact"]:
-        return (
-            f"{stopped} The hooks refuse Git commands while the workflow waits for the user, so ask the user to "
+        end_it = (
+            "The hooks refuse Git commands while the workflow waits for the user, so ask the user to "
             "end it in their own terminal: git rebase --continue, or git rebase --abort to undo it"
         )
-    return (
-        f"{stopped} Resolve what stopped it and run git rebase --continue; or, if the user agrees, "
-        "undo it with git rebase --abort"
-    )
+    else:
+        end_it = (
+            "Resolve what stopped it and run git rebase --continue; or, if the user agrees, "
+            "undo it with git rebase --abort"
+        )
+    then = "" if rebasing == state["branch"] else f". After that: {switch_back}"
+    return f"A rebase of '{_one_line(rebasing)}' is not finished. {end_it}{then}"
 
 
 def get_head_sha(repo_root: Path) -> str:
@@ -547,7 +553,7 @@ def _changed_files(repo_root: Path, old_tree: str, new_tree: str) -> list[str]:
 def check_integrity(repo_root: Path, snapshot: dict[str, str]) -> tuple[str, str, list[str]]:
     """Compare the tree with a gate snapshot: ("intact" | "changed" | "unchecked", reason, changed files)."""
     if "error" in snapshot:
-        return "unchecked", f"no snapshot was taken when the gate opened: {snapshot['error']}", []
+        return "unchecked", f"no snapshot was taken when the gate opened: {_one_line(snapshot['error'])}", []
     now = compute_tree_fingerprint(repo_root)
     if "error" in now:
         return "unchecked", now["error"], []
@@ -744,8 +750,11 @@ def cmd_status(repo_root: Path, all_changes: bool = False) -> dict[str, Any]:
 
 def is_secret_path(path: str) -> bool:
     """Whether the name says that the file holds secrets."""
-    # Windows opens the same file whatever the case, with dots or spaces at the end, and by `name::$DATA`.
-    parts = [part.split(":")[0].rstrip(" .") for part in path.lower().replace("\\", "/").split("/")]
+    # Windows opens the same file whatever the case, with dots or spaces at the end, and by `name::$DATA`;
+    # elsewhere a colon is a part of the name.
+    if ":" in path and is_secret_path(re.sub(r":[^/\\]*", "", path)):
+        return True
+    parts = [part.rstrip(" .") for part in path.lower().replace("\\", "/").split("/")]
     name = parts[-1]
     if name in ENV_TEMPLATES:
         return False
@@ -758,7 +767,8 @@ def _hidden_in_diff(repo_root: Path, base: str) -> dict[str, str]:
     """Changed files that a diff must not print, with the status letter of each.
 
     A changed secret file that got an ordinary name is found by its content, and so is the reverse.
-    A copy of a secret file that did not change itself is not found.
+    Not found are a copy of a secret file that did not change itself, and one moved over a file so
+    small that Git does not look for a rewrite there (400 bytes).
     """
     def names(*options: str) -> list[str]:
         args = ["diff", "--no-ext-diff", "--name-status", "-z", *options, base]
@@ -768,7 +778,7 @@ def _hidden_in_diff(repo_root: Path, base: str) -> dict[str, str]:
     changed = dict(zip(fields[1::2], fields[::2]))
     hidden = {path for path in changed if is_secret_path(path)}
     if hidden:
-        left = iter(names(f"-C{SECRET_COPY_SIMILARITY}", "-l0"))
+        left = iter(names("-B", f"-C{SECRET_COPY_SIMILARITY}", "-l0"))
         for status in left:
             paths = [next(left) for _ in range(2 if status[0] in "RC" else 1)]
             if any(is_secret_path(path) for path in paths):
@@ -806,7 +816,9 @@ def cmd_inspect(repo_root: Path, sub: str, target: str | None = None) -> dict[st
         if not resolved.is_file():
             raise WorkflowError(f"file not found: {target}")
         relative = resolved.relative_to(root_resolved).as_posix()
-        if is_secret_path(relative) or is_secret_path(Path(target).name):
+        # The name that was asked for counts too: a link may lead from `secrets/` to an ordinary folder.
+        asked = Path(target).name if Path(target).is_absolute() else os.path.normpath(target)
+        if is_secret_path(relative) or is_secret_path(asked):
             raise WorkflowError(f"{_one_line(relative)} looks like a file with secrets, so it is not shown")
         return {"path": str(resolved), "content": resolved.read_text(encoding="utf-8", errors="replace")}
     raise WorkflowError(f"unknown inspect subcommand: {sub}")
