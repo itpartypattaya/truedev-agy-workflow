@@ -131,7 +131,7 @@ Versions 0.2.0 to 0.3.0 were run inside Antigravity CLI 1.6.4 on Windows, with G
 - a gate seen from the parent folder, and `recover` followed by `approve` with changed files (refused);
 - with `always-proceed`: `approve` in the turn that opened the gate (refused), and after the next message (done).
 
-The changes after 0.3.0 were run in the same CLI, on throwaway repositories:
+Version 0.4.0 was run in the same CLI, on throwaway repositories:
 
 - `init` with a missing slice (refused), a write and a command at an open gate (refused), `approve` in the turn that opened the gate (refused);
 - files changed behind the agent: `status` and `approve` named them, `inspect` hid the content of `.env`;
@@ -145,7 +145,7 @@ In the desktop app 2.43.1 on Windows, versions 0.2.1 and 0.3.0:
 - when questions are on, `approve` shows the plugin's explanation and only a one-time "yes"; unanswered, it waited, and a refusal left the gate closed;
 - in Turbo mode with version 0.3.0: `approve` in the turn that opened the gate was refused; after a message, or an answer to a question of the agent, the app still showed the confirmation and waited for it.
 
-Not tested live: the changes after 0.3.0 in the desktop app, the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
+Not tested live: version 0.4.0 in the desktop app, the IDE, macOS and Linux, MCP and browser tools at an open gate. The unit tests send recorded forms of the payload to the hook; they do not start Antigravity.
 
 ## Requirements
 

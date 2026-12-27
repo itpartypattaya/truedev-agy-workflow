@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-27
 
 Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up beside them. Each was reproduced here first and has a test that fails without the fix. Tested live in Antigravity CLI 1.6.4 on Windows; not in the desktop app.
 
@@ -21,6 +21,11 @@ Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up 
 - Changed files in a submodule no longer pass as intact. The check cannot compare them, so it now says "not checked" with the name of the submodule, and `approve` needs `--accept-changes`. The same goes for a new commit in a submodule with `ignore = all`.
 - A rebase that stopped on a conflict is no longer reported as another branch. `status` advises `git rebase --continue` or `--abort`, and `Stop` stays silent. Steps still cannot move on until the rebase ends.
 - `recover` and `init` are refused during a rebase. They used to bind the workflow to a branch named `HEAD`.
+
+### Known limits
+
+- Hiding secrets goes by the name of the file and guards against showing them by accident, no more. A copy of a secret file that did not change itself is printed, and so is one moved over a file of less than 400 bytes.
+- In a submodule, files that are ignored or marked `assume-unchanged` or `skip-worktree` are not covered by the check. If Antigravity is opened in the submodule itself, the hook does not see a gate of the repository around it.
 
 ## 0.3.0 — 2026-12-26
 
