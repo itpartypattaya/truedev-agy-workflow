@@ -31,6 +31,8 @@ def _init_repo(tmp: Path, name: str = "repo") -> Path:
     _git(repo, "config", "user.name", "T")
     (repo / ".gitignore").write_text(".truedev/\n", encoding="utf-8")
     (repo / "a.txt").write_text("1\n", encoding="utf-8")
+    (repo / "docs" / "plan").mkdir(parents=True)
+    (repo / "docs" / "plan" / "slice-001.md").write_text("# Slice 1\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "init")
     return repo

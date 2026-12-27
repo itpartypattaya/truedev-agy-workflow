@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Findings carried over from TrueDev for Codex 1.3.0 to 1.3.2, and what turned up beside them. Each was reproduced here first and has a test that fails without the fix. Not yet tested in a live Antigravity.
+
+### Security
+
+- On Windows the runner no longer starts a `git.exe` that lies in the project folder. Windows looks in the current directory first, so a cloned repository could bring its own program. The hooks were not affected: they run in the plugin folder.
+- `inspect git-diff` and `inspect file` name files that usually hold secrets (`.env`, keys, `credentials.json` and the like) and do not print them, also when such a file was renamed. `read_file` of the agent is not affected.
+
+### Changed
+
+- `approve` and `status` name the files that changed since the gate opened, up to 20; the new `status --all-changes` lists them all. A moved HEAD with the same files is told apart. Line breaks and control characters in a file name are shown escaped.
+- `enforcement` in `status` no longer reads `antigravity-hooks`. The runner cannot see whether Antigravity loaded the hooks, and now says so.
+- `init --slice` needs a file that exists inside the repository. A typo used to start a workflow for nothing. Workflows already started are not affected.
+- `next_action` at the compact checkpoint says what to do if a new session did not release it.
+
+### Fixed
+
+- Changed files in a submodule no longer pass as intact. The check cannot compare them, so it now says "not checked" with the name of the submodule, and `approve` needs `--accept-changes`. The same goes for a new commit in a submodule with `ignore = all`.
+- A rebase that stopped on a conflict is no longer reported as another branch. `status` advises `git rebase --continue` or `--abort`, and `Stop` stays silent. Steps still cannot move on until the rebase ends.
+- `recover` is refused during a rebase. It used to bind the workflow to a branch named `HEAD`.
+
 ## 0.3.0 — 2026-12-26
 
 ### Added
